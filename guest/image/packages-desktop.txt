@@ -1,0 +1,28 @@
+# NtscVM-Cage Debian 13 (Trixie) Desktop Incremental Layer Packages
+# Aligned with plan.md Section 6.1
+
+# Minimal XFCE4 Desktop
+xfce4
+xfce4-terminal
+dbus-x11
+x11-xserver-utils
+
+# VNC & noVNC Web Desktop
+tigervnc-standalone-server
+tigervnc-common
+novnc
+websockify
+
+# Windows Native RDP Support
+xrdp
+xorgxrdp
+
+# Networking GUI Tools
+wireshark
+wireshark-common
+firefox-esr
+
+# CJK Fonts & Input Method
+fonts-noto-cjk
+fcitx5
+fcitx5-chinese-addons

@@ -1,0 +1,54 @@
+# NtscVM-Cage Debian 13 (Trixie) Base Layer Packages
+# Aligned with plan.md Section 6.2
+
+# L2 / L3 Observation & Diagnostics
+iproute2
+net-tools
+iputils-ping
+arping
+traceroute
+mtr-tiny
+ethtool
+
+# L4 / L7 Interaction & Service Debugging
+netcat-openbsd
+ncat
+socat
+curl
+wget
+telnet
+lftp
+dnsutils
+whois
+dnsmasq-base
+nginx-light
+iperf3
+
+# Packet Capture & Security Probing
+tcpdump
+tshark
+nmap
+hping3
+python3-scapy
+
+# Firewall & Virtual Networking
+nftables
+iptables
+conntrack
+bridge-utils
+
+# Development, Package Management & Guest Runtime
+sudo
+openssh-server
+git
+vim
+nano
+tmux
+python3
+python3-pip
+python3-aiohttp
+bash-completion
+ca-certificates
+cloud-guest-utils
+e2fsprogs
+parted

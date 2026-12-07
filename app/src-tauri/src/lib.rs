@@ -1,0 +1,611 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use ntscvm_core::downloader::{ImageManifest, find_images_manifest, probe_mirrors};
+use ntscvm_core::{
+    AgentTransport, AppSnapshot, AptMirrorRequest, CaptureStartRequest, DesktopMode, DoctorReport,
+    ExecRequest, ImageTier, MirrorProbe, PortForwardRule, Protocol, ProxyConfigRequest, ResetMode,
+    RuntimeState, VmConfig, VmLifecycle, VmManager, VmState,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+
+pub struct AppState {
+    pub manager: Arc<VmManager>,
+}
+
+fn err_str(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct Sha256Result {
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewPortForwardRule {
+    pub name: String,
+    pub protocol: Protocol,
+    pub bind_addr: String,
+    pub host_port: u16,
+    pub guest_port: u16,
+    #[serde(default)]
+    pub auto_detected: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+pub struct DesktopStartResult {
+    pub novnc_port: Option<u16>,
+    pub rdp_port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExecCommandResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaptureFileResult {
+    pub file: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UiFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DownloadFileResult {
+    pub host_path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AptMirrorResult {
+    pub mirror: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProxyResult {
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiagnosticsResult {
+    pub zip_path: String,
+}
+
+fn normalize_guest_rel_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed == "/home/ntsc" || trimmed == "/home/ntsc/" || trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .strip_prefix("/home/ntsc/")
+        .unwrap_or(trimmed)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn to_guest_abs_path(rel_or_abs: &str) -> String {
+    if rel_or_abs.starts_with("/home/ntsc") {
+        rel_or_abs.to_string()
+    } else if rel_or_abs.is_empty() {
+        "/home/ntsc".to_string()
+    } else {
+        format!("/home/ntsc/{}", rel_or_abs.trim_start_matches('/'))
+    }
+}
+
+#[tauri::command]
+async fn cmd_doctor(state: State<'_, AppState>) -> Result<DoctorReport, String> {
+    state.manager.doctor().map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let config = state.manager.load_config().map_err(err_str)?;
+    let runtime = state.manager.status().await.map_err(err_str)?;
+    let health = if runtime.state == VmState::Running {
+        state.manager.guest_health().await.ok()
+    } else {
+        None
+    };
+    Ok(AppSnapshot {
+        config,
+        runtime,
+        health,
+    })
+}
+
+#[tauri::command]
+async fn cmd_probe_mirrors(tier: ImageTier) -> Result<Vec<MirrorProbe>, String> {
+    let manifest_path = find_images_manifest()
+        .ok_or_else(|| "images-manifest.json not found".to_string())?;
+    let manifest = ImageManifest::load_from_file(&manifest_path).map_err(err_str)?;
+    let entry = manifest
+        .find_tier(tier)
+        .ok_or_else(|| format!("tier `{tier}` not found in images-manifest.json"))?;
+    Ok(probe_mirrors(&entry.mirrors, Duration::from_secs(5)).await)
+}
+
+#[tauri::command]
+async fn cmd_download_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: ImageTier,
+) -> Result<Sha256Result, String> {
+    let mut final_sha = String::new();
+    let app_clone = app.clone();
+    state
+        .manager
+        .fetch_image(tier, None, |progress| {
+            if let Some(ref sha) = progress.sha256 {
+                final_sha = sha.clone();
+            }
+            let _ = app_clone.emit("ntscvm://download-progress", &progress);
+        })
+        .await
+        .map_err(err_str)?;
+
+    let mut cfg = state.manager.load_config().map_err(err_str)?;
+    cfg.tier = tier;
+    cfg.setup_completed = true;
+    state.manager.save_config(&cfg).map_err(err_str)?;
+
+    Ok(Sha256Result { sha256: final_sha })
+}
+
+#[tauri::command]
+async fn cmd_import_image(
+    state: State<'_, AppState>,
+    tier: ImageTier,
+    file_path: String,
+) -> Result<Sha256Result, String> {
+    let path = PathBuf::from(&file_path);
+    state
+        .manager
+        .import_image(tier, &path, None)
+        .map_err(err_str)?;
+
+    let mut cfg = state.manager.load_config().map_err(err_str)?;
+    cfg.tier = tier;
+    cfg.setup_completed = true;
+    state.manager.save_config(&cfg).map_err(err_str)?;
+
+    Ok(Sha256Result {
+        sha256: "verified-local-import".to_string(),
+    })
+}
+
+#[tauri::command]
+async fn cmd_vm_start(state: State<'_, AppState>) -> Result<RuntimeState, String> {
+    state.manager.start().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_vm_stop(state: State<'_, AppState>) -> Result<RuntimeState, String> {
+    state.manager.stop().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_vm_restart(state: State<'_, AppState>) -> Result<RuntimeState, String> {
+    state.manager.restart().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_vm_reset_system(state: State<'_, AppState>) -> Result<RuntimeState, String> {
+    state
+        .manager
+        .reset(ResetMode::SystemOnly)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_vm_factory_reset(state: State<'_, AppState>) -> Result<RuntimeState, String> {
+    state
+        .manager
+        .reset(ResetMode::Factory)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_upgrade_to_desktop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RuntimeState, String> {
+    let status = state.manager.image_status().map_err(err_str)?;
+    if !status.desktop_ready {
+        let app_clone = app.clone();
+        state
+            .manager
+            .fetch_image(ImageTier::Desktop, None, |progress| {
+                let _ = app_clone.emit("ntscvm://download-progress", &progress);
+            })
+            .await
+            .map_err(err_str)?;
+    }
+
+    let rt = state.manager.status().await.map_err(err_str)?;
+    if rt.state.is_active() {
+        state.manager.stop().await.map_err(err_str)?;
+    }
+
+    state
+        .manager
+        .reset(ResetMode::UpgradeDesktop)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_port_add(
+    state: State<'_, AppState>,
+    rule: NewPortForwardRule,
+) -> Result<PortForwardRule, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let created = PortForwardRule {
+        id: format!("pf-{}-{}-{}", rule.protocol, rule.host_port, ts),
+        name: rule.name,
+        protocol: rule.protocol,
+        bind_addr: rule.bind_addr,
+        host_port: rule.host_port,
+        guest_port: rule.guest_port,
+        auto_detected: rule.auto_detected,
+        enabled: rule.enabled,
+    };
+    // UI has already shown the explicit 0.0.0.0 LAN confirmation dialog before calling cmd_port_add.
+    state
+        .manager
+        .add_port_forward(created.clone(), true)
+        .await
+        .map_err(err_str)?;
+    Ok(created)
+}
+
+#[tauri::command]
+async fn cmd_port_remove(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .manager
+        .remove_port_forward(&id)
+        .await
+        .map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cmd_open_external_ssh(state: State<'_, AppState>) -> Result<String, String> {
+    let paths = state.manager.effective_paths().map_err(err_str)?;
+    let ssh_cfg = paths.ssh_config_file();
+    let cfg_str = ssh_cfg.to_string_lossy().into_owned();
+
+    let wt_result = Command::new("wt.exe")
+        .args(["ssh", "-F", &cfg_str, "ntscvm"])
+        .spawn();
+
+    if wt_result.is_ok() {
+        return Ok(format!("wt.exe ssh -F \"{cfg_str}\" ntscvm"));
+    }
+
+    Command::new("cmd")
+        .args(["/C", "start", "ssh", "-F", &cfg_str, "ntscvm"])
+        .spawn()
+        .map_err(|e| format!("failed to launch external SSH terminal: {e}"))?;
+    Ok(format!("ssh -F \"{cfg_str}\" ntscvm"))
+}
+
+#[tauri::command]
+async fn cmd_desktop_start(
+    state: State<'_, AppState>,
+    mode: DesktopMode,
+) -> Result<DesktopStartResult, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    client.desktop_start(mode).await.map_err(err_str)?;
+    let rt = state.manager.read_runtime_state().map_err(err_str)?;
+    Ok(DesktopStartResult {
+        novnc_port: rt.novnc_port,
+        rdp_port: rt.rdp_port,
+    })
+}
+
+#[tauri::command]
+async fn cmd_desktop_stop(state: State<'_, AppState>) -> Result<(), String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    client.desktop_stop().await.map_err(err_str)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn cmd_open_rdp(state: State<'_, AppState>) -> Result<String, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    client.desktop_start(DesktopMode::Rdp).await.map_err(err_str)?;
+    let rt = state.manager.read_runtime_state().map_err(err_str)?;
+    let rdp_port = rt
+        .rdp_port
+        .ok_or_else(|| "RDP host port not allocated in runtime state".to_string())?;
+    let target = format!("/v:127.0.0.1:{rdp_port}");
+    Command::new("mstsc.exe")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| format!("failed to launch mstsc.exe: {e}"))?;
+    Ok(format!("mstsc.exe {target}"))
+}
+
+#[tauri::command]
+async fn cmd_guest_exec(
+    state: State<'_, AppState>,
+    command: String,
+) -> Result<ExecCommandResult, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let resp = client
+        .exec(&ExecRequest {
+            command,
+            cwd: Some("/home/ntsc".to_string()),
+            timeout_sec: Some(30),
+        })
+        .await
+        .map_err(err_str)?;
+    Ok(ExecCommandResult {
+        exit_code: resp.exit_code,
+        stdout: resp.stdout,
+        stderr: resp.stderr,
+    })
+}
+
+#[tauri::command]
+async fn cmd_capture_start(
+    state: State<'_, AppState>,
+    name: Option<String>,
+) -> Result<CaptureFileResult, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let resp = client
+        .capture_start(&CaptureStartRequest {
+            name,
+            interface: "eth0".to_string(),
+            bpf_filter: Some("not tcp port 7700".to_string()),
+        })
+        .await
+        .map_err(err_str)?;
+    Ok(CaptureFileResult {
+        file: resp.file_path,
+    })
+}
+
+#[tauri::command]
+async fn cmd_capture_stop(state: State<'_, AppState>) -> Result<CaptureFileResult, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let resp = client.capture_stop().await.map_err(err_str)?;
+    Ok(CaptureFileResult {
+        file: resp
+            .file_path
+            .unwrap_or_else(|| "/home/ntsc/captures/edge.pcapng".to_string()),
+    })
+}
+
+#[tauri::command]
+async fn cmd_files_list(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<UiFileEntry>, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let rel = normalize_guest_rel_path(&path);
+    let resp = client.list_files(&rel).await.map_err(err_str)?;
+    Ok(resp
+        .entries
+        .into_iter()
+        .map(|e| UiFileEntry {
+            name: e.name,
+            path: to_guest_abs_path(&e.path),
+            is_dir: e.is_dir,
+            size: e.size,
+            modified: e.mtime.to_string(),
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn cmd_files_upload(
+    state: State<'_, AppState>,
+    dir_path: String,
+    file_name: String,
+    content_base64: String,
+) -> Result<UiFileEntry, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content_base64.as_bytes())
+        .map_err(|e| format!("invalid base64 payload: {e}"))?;
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let rel_dir = normalize_guest_rel_path(&dir_path);
+    let rel_target = if rel_dir.is_empty() {
+        file_name.clone()
+    } else {
+        format!("{rel_dir}/{file_name}")
+    };
+    let uploaded = client
+        .upload_file(&rel_target, bytes)
+        .await
+        .map_err(err_str)?;
+    Ok(UiFileEntry {
+        name: file_name,
+        path: to_guest_abs_path(&uploaded.path),
+        is_dir: false,
+        size: uploaded.size,
+        modified: "just now".to_string(),
+    })
+}
+
+#[tauri::command]
+async fn cmd_files_download(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<DownloadFileResult, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let rel = normalize_guest_rel_path(&path);
+    let bytes = client.download_file(&rel).await.map_err(err_str)?;
+    let paths = state.manager.effective_paths().map_err(err_str)?;
+    paths.ensure_dirs().map_err(err_str)?;
+    let file_name = Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download.bin");
+    let dest = paths.captures_dir().join(file_name);
+    std::fs::write(&dest, bytes).map_err(err_str)?;
+    Ok(DownloadFileResult {
+        host_path: dest.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+async fn cmd_update_resources(
+    state: State<'_, AppState>,
+    vcpus: u32,
+    memory_mb: u32,
+) -> Result<VmConfig, String> {
+    let mut cfg = state.manager.load_config().map_err(err_str)?;
+    cfg.vcpus = vcpus;
+    cfg.memory_mb = memory_mb;
+    state.manager.save_config(&cfg).map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_migrate_storage(
+    state: State<'_, AppState>,
+    new_dir: String,
+) -> Result<VmConfig, String> {
+    state
+        .manager
+        .migrate_storage_dir(Path::new(&new_dir))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_apt_mirror(state: State<'_, AppState>) -> Result<AptMirrorResult, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let resp = client
+        .select_apt_mirror(&AptMirrorRequest {
+            mirror: "auto".to_string(),
+        })
+        .await
+        .map_err(err_str)?;
+
+    let mut cfg = state.manager.load_config().map_err(err_str)?;
+    cfg.apt_mirror = resp.url.clone();
+    let _ = state.manager.save_config(&cfg);
+
+    let latency_ms = resp
+        .latencies_ms
+        .get(&resp.selected)
+        .copied()
+        .flatten()
+        .unwrap_or(0.0)
+        .round() as u64;
+    Ok(AptMirrorResult {
+        mirror: resp.url,
+        latency_ms,
+    })
+}
+
+#[tauri::command]
+async fn cmd_network_proxy(
+    state: State<'_, AppState>,
+    port: Option<u16>,
+) -> Result<ProxyResult, String> {
+    let mut cfg = state.manager.load_config().map_err(err_str)?;
+    cfg.host_proxy_port = port;
+    state.manager.save_config(&cfg).map_err(err_str)?;
+
+    if let Ok(client) = state.manager.agent_client() {
+        let resp = client
+            .set_network_proxy(&ProxyConfigRequest {
+                enabled: port.is_some(),
+                port,
+            })
+            .await
+            .map_err(err_str)?;
+        return Ok(ProxyResult {
+            proxy_url: resp.proxy_url,
+        });
+    }
+
+    Ok(ProxyResult {
+        proxy_url: port.map(|p| format!("http://10.0.2.2:{p}")),
+    })
+}
+
+#[tauri::command]
+async fn cmd_export_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticsResult, String> {
+    let paths = state.manager.effective_paths().map_err(err_str)?;
+    paths.ensure_dirs().map_err(err_str)?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dest = paths
+        .logs_dir()
+        .join(format!("ntscvm-diagnostics-{ts}.zip"));
+    let zip_path = state.manager.export_diagnostics(&dest).map_err(err_str)?;
+    Ok(DiagnosticsResult { zip_path })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let manager = Arc::new(
+        VmManager::discover().expect("failed to initialize NtscVM-Cage VmManager"),
+    );
+
+    tauri::Builder::default()
+        .manage(AppState { manager })
+        .invoke_handler(tauri::generate_handler![
+            cmd_doctor,
+            cmd_get_snapshot,
+            cmd_probe_mirrors,
+            cmd_download_image,
+            cmd_import_image,
+            cmd_vm_start,
+            cmd_vm_stop,
+            cmd_vm_restart,
+            cmd_vm_reset_system,
+            cmd_vm_factory_reset,
+            cmd_upgrade_to_desktop,
+            cmd_port_add,
+            cmd_port_remove,
+            cmd_open_external_ssh,
+            cmd_desktop_start,
+            cmd_desktop_stop,
+            cmd_open_rdp,
+            cmd_guest_exec,
+            cmd_capture_start,
+            cmd_capture_stop,
+            cmd_files_list,
+            cmd_files_upload,
+            cmd_files_download,
+            cmd_update_resources,
+            cmd_migrate_storage,
+            cmd_apt_mirror,
+            cmd_network_proxy,
+            cmd_export_diagnostics,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running NtscVM-Cage Tauri application");
+}

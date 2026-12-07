@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "architecture": "amd64",
+  "webview2": {
+    "version": "Evergreen snapshot 2026-11-01",
+    "file": "MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+    "url": "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/d5cc3c1c-bb59-4158-aedc-db0035e44466/MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+    "algorithm": "SHA256",
+    "hash": "62863f0f0611a16ccf124b4f15650c3b66624504eba74d7cde1e2ae5d951249b",
+    "source": "https://developer.microsoft.com/en-us/microsoft-edge/webview2/",
+    "license": "Proprietary (Microsoft Edge WebView2 Runtime)"
+  },
+  "qemu": {
+    "version": "11.1.0",
+    "file": "qemu-w64-setup-20260811.exe",
+    "url": "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe",
+    "algorithm": "SHA512",
+    "hash": "5bcf9eed634e8575a37b74f445af41a2fe4106da512d0c30c368301d4c105037fdfab40a5287367a28a957624cddebbc8c07e16c88ab6634f554cdf3d16bf543",
+    "source": "https://repo.or.cz/qemu/ar7.git/commit/e470268ff446ec56728215a987ed166d5ed8fb64",
+    "license": "GPL-2.0-or-later"
+  },
+  "qemuRuntime": {
+    "version": "11.1.0",
+    "sourceCommit": "e470268ff446ec56728215a987ed166d5ed8fb64",
+    "source": "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe",
+    "license": "GPL-2.0-or-later",
+    "archiveUrl": "https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/qemu-windows-amd64-11.1.0.zip",
+    "archiveSha256": "PENDING_RUNTIME_ARCHIVE_PUBLISH",
+    "requiredFiles": [
+      {
+        "name": "qemu-system-x86_64.exe",
+        "sha256": "c2e09156183dfd6453439196d0e526cfde096f131c5fdfe132d950b591af78ed"
+      },
+      {
+        "name": "qemu-img.exe",
+        "sha256": "879e13e341e0382a4afee6dbadf159a2f0b2800a4c5de927352e9ab51c4b4af0"
+      },
+      {
+        "name": "libslirp-0.dll",
+        "sha256": "9d23d7affa1f1df05f55711c927447e81ce60e8ad4999a63daca9767cf507bf1"
+      },
+      {
+        "name": "libfdt-1.dll",
+        "sha256": "d310645743bf27a35e7bee4a7829e6267dfeac514dc6d3c1598ed1da41b435d6"
+      },
+      {
+        "name": "libglib-2.0-0.dll",
+        "sha256": "e0bf2dd034f1cc5408bed78ec37ef75d8a4abc0998fbf0b3d3b41a36c5e1575f"
+      },
+      {
+        "name": "libiconv-2.dll",
+        "sha256": "19c5fe15fe064e8895b39fe46749806db76ef5fe43597ae8e84e4119453e90f8"
+      },
+      {
+        "name": "libintl-8.dll",
+        "sha256": "e2677bca30c26006043b0710abf5f6810999d1c0c167ae0ab383c285928698cf"
+      },
+      {
+        "name": "libpcre2-8-0.dll",
+        "sha256": "5bd6e5b993fe5b41223e5e22c5ca6a69fd17f1ed4ee71197ef857fd20bdba900"
+      },
+      {
+        "name": "libpixman-1-0.dll",
+        "sha256": "32e92b30bcd8964a28d7626359c4098c1f0fd3494e4fec7145cef59e5f1c758c"
+      },
+      {
+        "name": "libwinpthread-1.dll",
+        "sha256": "5e6e3ad5fcdf58a0f6261a9e94b3ffee7620b2205f4bf61c87269a649965bd8d"
+      },
+      {
+        "name": "libz-1.dll",
+        "sha256": "6ca744a6f725c2177c297a85d2f88d6ed77e9f76fdd6d5d90827d3824f7f87ac"
+      }
+    ],
+    "optionalSubdirs": [
+      "share"
+    ]
+  },
+  "debian13GenericCloud": {
+    "version": "trixie-latest",
+    "file": "debian-13-genericcloud-amd64.qcow2",
+    "url": "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2",
+    "mirrors": [
+      "https://mirrors.ustc.edu.cn/debian-cdimage/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2",
+      "https://mirrors.tuna.tsinghua.edu.cn/debian-cdimage/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+    ],
+    "sha512SumsUrl": "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS",
+    "algorithm": "SHA512",
+    "hash": "f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407",
+    "source": "https://cloud.debian.org/images/cloud/trixie/latest/",
+    "license": "Debian-DFSG"
+  }
+}

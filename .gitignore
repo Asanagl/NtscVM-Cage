@@ -1,0 +1,45 @@
+# Rust & Tauri build outputs
+/target/
+**/target/
+
+# Bundled QEMU runtime fetched by `cargo xtask fetch-runtime` (not committed)
+/runtime/
+
+# Frontend dependencies & build artifacts
+**/node_modules/
+/app/ui/dist/
+/app/ui/coverage/
+
+# Guest Python caches & test artifacts
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Disk images, downloads, packet captures, and runtime locks/secrets
+*.qcow2
+*.raw
+*.iso
+*.part
+*.pcap
+*.pcapng
+*.pid
+*.exe
+*.dll
+*.msix
+*.zip
+ntscvm.lock
+secrets.json
+fw_cfg.json
+runtime.json
+serial.log
+events.jsonl
+
+# OS & Editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.env
+.env.local

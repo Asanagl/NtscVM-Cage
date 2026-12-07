@@ -1,0 +1,24 @@
+//! Core virtualization, QMP port forwarding, image downloader, diagnostics,
+//! and guest agent client for NtscVM-Cage.
+
+pub mod agent_client;
+pub mod arch;
+pub mod config;
+pub mod doctor;
+pub mod downloader;
+pub mod events;
+pub mod job_object;
+pub mod lock;
+pub mod manager;
+pub mod paths;
+pub mod qemu;
+pub mod qmp;
+pub mod secrets;
+
+pub use agent_client::AgentClient;
+pub use arch::*;
+pub use job_object::JobObject;
+pub use lock::InstanceLock;
+pub use manager::VmManager;
+pub use paths::AppPaths;
+pub use qmp::QmpClient;

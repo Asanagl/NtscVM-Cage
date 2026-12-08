@@ -1,0 +1,27 @@
+name: 💡 功能建议 (Feature Request)
+description: 提出面向计算机网络学习的新特性或体验改进建议
+title: "[Feat]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 学习或使用场景痛点
+      description: 描述你在学习计算机网络或使用本工具时遇到的问题（该功能将服务于哪类实验场景？）
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方式
+      description: 描述你希望的交互界面、CLI 命令或网络观测能力
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: 参与意愿
+      options:
+        - label: 我已确认该功能符合“轻量即开即用、非硬性课程化”的项目定位
+          required: true
+        - label: 我愿意在维护者确认设计后提交 Pull Request 实现此功能

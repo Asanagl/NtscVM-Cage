@@ -1,0 +1,23 @@
+name: 📦 环境适配 / 镜像 / 打包问题
+description: 反馈 WHPX、Win11 智能应用控制 (SAC)、杀软误报、镜像下载源或 MSIX/NSIS 安装问题
+title: "[Env/Pkg]: "
+labels: ["packaging", "triage"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题分类
+      options:
+        - WHPX 开启 / BIOS 虚拟化 / TCG 回退
+        - Win11 智能应用控制 (SAC) / 杀毒软件拦截
+        - 国内镜像下载测速 / apt 换源 / 宿主机代理同步
+        - NSIS / Portable / MSIX 安装或商店签名问题
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 环境详情与报错截图/日志
+      description: 请说明 Windows 版本、是否使用代理软件（如 Clash / v2rayN）、以及完整错误码或弹窗内容
+    validations:
+      required: true

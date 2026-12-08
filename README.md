@@ -24,7 +24,7 @@
 | :--- | :--- | :--- |
 | **Portable 便携版** (`NtscVM-Cage_v0.1.0_x64-portable.zip`) | 免安装解压即用、U 盘随身实验 | 默认 `%USERPROFILE%\.ntscvm-cage\`；运行 `Launch-Portable-LocalData.cmd` 可将全部数据隔离在同目录 `data\` 下 |
 | **NSIS 安装包** (`NtscVM-Cage_0.1.0_x64-setup.exe`) | 普通 Windows 用户按用户静默安装 | `%USERPROFILE%\.ntscvm-cage\`（卸载默认保留个人数据，支持设置页迁移大容量镜像至 D/E 盘） |
-| **MSIX / Microsoft Store** (`NtscVM-Cage_0.1_x64.msix`) | Win10/11 商店分发与企业签名部署 | `%USERPROFILE%\.ntscvm-cage\`（关闭 VFS 写虚拟化，与其它安装方式共享数据目录） |
+| **MSIX / Microsoft Store** (`NtscVM-Cage_0.1.0_x64.msix`) | Win10/11 商店分发与企业签名部署 | `%USERPROFILE%\.ntscvm-cage\`（关闭 VFS 写虚拟化，与其它安装方式共享数据目录） |
 
 ---
 
@@ -55,6 +55,18 @@ cargo xtask package-msix --self-sign-dev
 ```
 
 更多关于 Microsoft Store 与本地证书签名发布流程，请参阅 [packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)。
+
+---
+
+## 文档与参与贡献
+
+- 系统架构总览：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 跨层契约与接口规范：[docs/architecture-contracts.md](docs/architecture-contracts.md)
+- 代码审查规范：[docs/CODE_REVIEW_GUIDELINES.md](docs/CODE_REVIEW_GUIDELINES.md)
+- `v0.1.0` 安全与代码审计归档：[docs/audits/CODE_REVIEW_v0.1.0.md](docs/audits/CODE_REVIEW_v0.1.0.md)
+- 贡献指南与提交流程：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 安全漏洞上报政策：[SECURITY.md](SECURITY.md)
+- 版本更新日志：[CHANGELOG.md](CHANGELOG.md)
 
 ---
 

@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-core-and-cli:
+    name: Rust Core, CLI & xtask (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+      - name: Check xtask dry-run pipelines
+        run: |
+          cargo run -p xtask -- build-guest --variant base --dry-run
+          cargo run -p xtask -- build-guest --variant desktop --dry-run
+
+  frontend-ui-and-tauri:
+    name: React UI & Tauri v2 Check (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: app/ui/pnpm-lock.yaml
+      - name: Install UI dependencies
+        run: pnpm --dir app/ui install --frozen-lockfile
+      - name: Run UI tests
+        run: pnpm --dir app/ui test
+      - name: Build UI bundle
+        run: pnpm --dir app/ui build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Check Tauri Rust crate
+        run: cargo check --manifest-path app/src-tauri/Cargo.toml
+
+  guest-agent-tests:
+    name: Guest Agent pytest (Windows & Ubuntu)
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install agent & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "./guest/agent[dev]"
+      - name: Run guest agent pytest suite
+        working-directory: guest/agent
+        run: python -m pytest -v

@@ -1,6 +1,7 @@
 # Rust & Tauri build outputs
 /target/
 **/target/
+/app/src-tauri/gen/schemas/
 
 # Bundled QEMU runtime fetched by `cargo xtask fetch-runtime` (not committed)
 /runtime/

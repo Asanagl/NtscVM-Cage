@@ -33,6 +33,20 @@ class _FakeProc:
         return self.returncode or 0
 
 
+class _FakeWebsockifyProc:
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+
+    def terminate(self) -> None:
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+    async def wait(self) -> int:
+        return self.returncode or 0
+
+
 async def test_desktop_start_stop_and_mutex_switch(tmp_path: Path) -> None:
     calls: list[list[str]] = []
 
@@ -40,8 +54,18 @@ async def test_desktop_start_stop_and_mutex_switch(tmp_path: Path) -> None:
         calls.append(cmd)
         return 0, "", ""
 
+    async def ok_probe(_port: int) -> bool:
+        return True
+
+    async def fake_websockify() -> _FakeWebsockifyProc:
+        return _FakeWebsockifyProc()
+
     cfg = RuntimeConfig(agent_token="tok", home_root=tmp_path)
-    desktop = DesktopManager(run_cmd=fake_runner)
+    desktop = DesktopManager(
+        run_cmd=fake_runner,
+        port_probe=ok_probe,
+        spawn_websockify=fake_websockify,  # type: ignore[arg-type]
+    )
     app = create_app(cfg, desktop_manager=desktop)
 
     async with TestClient(TestServer(app)) as client:

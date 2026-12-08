@@ -418,9 +418,9 @@ c:\Users\Asanagi\ctf-prac-cage\
 | **M0：环境就绪与工程骨架** `[✅ M0 Passed]` | 安装/激活 Rust stable 工具链；初始化 Workspace、`ntscvm-core`、`ntscvm-cli`、Tauri v2 + React UI 骨架；实现 `cargo xtask fetch-runtime` 自动拉取并校验裁剪版 QEMU | `cargo test`、`pnpm build` 全部通过；`ntscvm doctor` 正常输出环境体检报告；内置 `qemu-system-x86_64.exe --version` 执行成功 |
 | **M1：多源下载器与分层母盘构建** `[✅ M1 Passed]` | 实现多源并发测速 + Range 断点续传 + 流式 SHA-256 校验 + 本地导入模块；完成 `guest/image` 与 `cargo xtask build-guest` 产出 `base` 与 `desktop` 双层 qcow2 | 下载器单元测试通过（本地 Mock HTTP 模拟断线续传、源失效切换、哈希错误拒绝）；成功产出可引导的 `base` 与 `desktop` 镜像与清单 |
 | **M2：QEMU/WHPX 引擎与 Agent 终端闭环** `[✅ M2 Passed]` | 实现双盘 overlay 创建、`fw_cfg` 免 ISO 注入、Job Object 防残留、优雅启停、双粒度重置、自适应换源、SSH 免密生成与 `ntscvm-agent` WebSocket PTY 终端 | `ntscvm vm start` 60 秒内进入 ready（WHPX）；应用内 `xterm.js` 与外部 `ssh` 均可秒连；`sudo apt update && sudo apt install -y htop` 成功；强杀主进程后无 QEMU 残留 |
-| **M3：QMP 动态端口映射与双引擎桌面** | 实现 QMP `hostfwd_add/remove` 热更新、监听端口自动发现、内嵌 `noVNC` 桌面、一键拉起 `mstsc.exe` RDP、Wireshark 免 root 抓包与 Firefox 验证 | 虚拟机内运行 `python3 -m http.server 8000` 自动被发现，一键映射后宿主机 `curl 127.0.0.1:8000` 通畅；内嵌 noVNC 与原生 RDP 均可流畅打开 Wireshark 抓包与 Firefox |
-| **M4：完整 UI、网络透视看板与文件互传** | 完成首次启动向导、实时网络拓扑透视看板、一键边界抓包导出、终端计网速查抽屉、文件拖拽互传、代理同步、脱敏诊断包与中英双语 | 手动端到端完整走通：首次向导 → 仅终端升级桌面层（`/home` 文件完好）→ 抓包导出 `.pcapng` → 一键重置系统 |
-| **M5：Windows 安装包打包与发布保障** | Tauri NSIS 按用户静默安装包打包、WebView2 引导集成、升级保留用户数据与卸载策略验证；可选 **MSIX 打包与 Microsoft Store / 开发者发布管线（`packaging/msix/`、`cargo xtask package-msix`、`makeappx.exe`/`signtool.exe`）** | 在干净 Windows 用户账户下从零双击安装并完整走通首次启动到打开桌面与 Wireshark；MSIX 包通过 `makeappx.exe` 结构与清单校验 |
+| **M3：QMP 动态端口映射与双引擎桌面** `[✅ M3 Passed]` | 实现 QMP `hostfwd_add/remove` 热更新、监听端口自动发现、内嵌 `noVNC` 桌面、一键拉起 `mstsc.exe` RDP、Wireshark 免 root 抓包与 Firefox 验证 | 虚拟机内运行 `python3 -m http.server 8000` 自动被发现，一键映射后宿主机 `curl 127.0.0.1:8000` 通畅；内嵌 noVNC 与原生 RDP 均可流畅打开 Wireshark 抓包与 Firefox |
+| **M4：完整 UI、网络透视看板与文件互传** `[✅ M4 Passed]` | 完成首次启动向导、实时网络拓扑透视看板、一键边界抓包导出、终端计网速查抽屉、文件拖拽互传、代理同步、脱敏诊断包与中英双语 | 手动端到端完整走通：首次向导 → 仅终端升级桌面层（`/home` 文件完好）→ 抓包导出 `.pcapng` → 一键重置系统 |
+| **M5：Windows 安装包打包与发布保障** `[✅ M5 Packaged & Verified]` | Tauri NSIS 按用户静默安装包打包、WebView2 引导集成、升级保留用户数据与卸载策略验证；可选 **MSIX 打包与 Microsoft Store / 开发者发布管线（`packaging/msix/`、`cargo xtask package-msix`、`makeappx.exe`/`signtool.exe`）** | 在干净 Windows 用户账户下从零双击安装并完整走通首次启动到打开桌面与 Wireshark；MSIX 包通过 `makeappx.exe` 结构与清单校验 |
 
 ---
 

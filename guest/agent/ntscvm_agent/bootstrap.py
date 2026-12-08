@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 
 from .apt_mirror import select_fastest_mirror
 from .config import RuntimeConfig
+from .files import chown_ntsc
 from .proxy import apply_proxy
 
 logger = logging.getLogger("ntscvm_agent.bootstrap")
@@ -31,28 +32,6 @@ async def default_run_cmd(cmd: list[str]) -> tuple[int, str, str]:
         out.decode("utf-8", errors="replace"),
         err.decode("utf-8", errors="replace"),
     )
-
-
-def _chown_ntsc(path: Path, recursive: bool = False) -> None:
-    """Set ownership to ntsc:ntsc when running on POSIX with ntsc user."""
-    if os.name != "posix":
-        return
-    try:
-        import pwd
-
-        pw = pwd.getpwnam("ntsc")
-    except (ImportError, KeyError):
-        return
-
-    if recursive and path.is_dir():
-        for root, dirs, files in os.walk(path):
-            os.chown(root, pw.pw_uid, pw.pw_gid)
-            for name in dirs:
-                os.chown(os.path.join(root, name), pw.pw_uid, pw.pw_gid)
-            for name in files:
-                os.chown(os.path.join(root, name), pw.pw_uid, pw.pw_gid)
-    else:
-        os.chown(path, pw.pw_uid, pw.pw_gid)
 
 
 async def ensure_home_disk(
@@ -103,8 +82,11 @@ async def ensure_home_disk(
                 dest = cfg.home_root / "Desktop" / desktop_file.name
                 if not dest.exists():
                     shutil.copy2(desktop_file, dest)
+                    chown_ntsc(dest)
 
-    _chown_ntsc(cfg.home_root, recursive=first_init)
+    chown_ntsc(cfg.home_root, recursive=first_init)
+    chown_ntsc(cfg.home_root / "captures")
+    chown_ntsc(cfg.home_root / "Desktop")
     return True
 
 
@@ -148,7 +130,7 @@ def configure_ssh_authorized_keys(cfg: RuntimeConfig) -> Path | None:
     if os.name == "posix":
         os.chmod(ssh_dir, 0o700)
         os.chmod(auth_keys_path, 0o600)
-        _chown_ntsc(ssh_dir, recursive=True)
+        chown_ntsc(ssh_dir, recursive=True)
 
     return auth_keys_path
 
@@ -174,18 +156,21 @@ async def ensure_first_boot_apt_mirror(cfg: RuntimeConfig) -> None:
 async def bootstrap_guest(
     cfg: RuntimeConfig,
     run_cmd: CommandRunner = default_run_cmd,
+    *,
+    run_apt_mirror: bool = True,
 ) -> None:
     """Execute idempotent startup provisioning steps."""
     await ensure_home_disk(cfg, run_cmd=run_cmd)
     await ensure_root_resized(run_cmd=run_cmd)
     configure_ssh_authorized_keys(cfg)
 
-    if cfg.host_proxy_port is not None and cfg.host_proxy_port > 0:
-        apply_proxy(
-            enabled=True,
-            port=cfg.host_proxy_port,
-            apt_conf_path=cfg.apt_proxy_conf_path,
-            profile_path=cfg.profile_proxy_path,
-        )
+    proxy_enabled = cfg.host_proxy_port is not None and cfg.host_proxy_port > 0
+    apply_proxy(
+        enabled=proxy_enabled,
+        port=cfg.host_proxy_port if proxy_enabled else None,
+        apt_conf_path=cfg.apt_proxy_conf_path,
+        profile_path=cfg.profile_proxy_path,
+    )
 
-    await ensure_first_boot_apt_mirror(cfg)
+    if run_apt_mirror:
+        await ensure_first_boot_apt_mirror(cfg)

@@ -38,19 +38,22 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
     (lp) => !rules.some((r) => r.protocol === lp.protocol && r.guest_port === lp.port)
   );
 
-  const commitRule = async () => {
+  const commitRule = async (confirmLan: boolean) => {
     setBusy(true);
     setError(null);
     try {
-      await ipc.addPortForward({
-        name: name.trim() || `${protocol.toUpperCase()} ${hostPort}->${guestPort}`,
-        protocol,
-        bind_addr: bindAddr,
-        host_port: hostPort,
-        guest_port: guestPort,
-        auto_detected: false,
-        enabled: true,
-      });
+      await ipc.addPortForward(
+        {
+          name: name.trim() || `${protocol.toUpperCase()} ${hostPort}->${guestPort}`,
+          protocol,
+          bind_addr: bindAddr,
+          host_port: hostPort,
+          guest_port: guestPort,
+          auto_detected: false,
+          enabled: true,
+        },
+        confirmLan
+      );
       await onRefresh();
       setModalOpen(false);
       setLanConfirmOpen(false);
@@ -67,7 +70,7 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
     if (bindAddr === '0.0.0.0') {
       setLanConfirmOpen(true);
     } else {
-      commitRule();
+      commitRule(false);
     }
   };
 
@@ -107,9 +110,12 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
 
   const handleRemove = async (id: string) => {
     setBusy(true);
+    setError(null);
     try {
       await ipc.removePortForward(id);
       await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -383,7 +389,7 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
               <button
                 type="button"
                 disabled={busy}
-                onClick={commitRule}
+                onClick={() => commitRule(true)}
                 className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
               >
                 {t('ports.lanWarnConfirm')}

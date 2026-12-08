@@ -35,6 +35,7 @@
     ],
     "resources": {
       "../../runtime/qemu/": "runtime/qemu/",
+      "../../target/release/ntscvm.exe": "ntscvm.exe",
       "../../images-manifest.json": "images-manifest.json",
       "../../dependencies.json": "dependencies.json"
     },

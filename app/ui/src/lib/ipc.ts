@@ -354,9 +354,22 @@ export const ipc = {
     return { ...mockRuntime };
   },
 
-  async upgradeToDesktop(): Promise<RuntimeState> {
+  async upgradeToDesktop(
+    onProgress?: (p: DownloadProgress) => void
+  ): Promise<RuntimeState> {
     if (isTauriRuntime()) {
-      return tauriInvoke<RuntimeState>('cmd_upgrade_to_desktop');
+      let unlisten: (() => void) | undefined;
+      if (onProgress) {
+        const { listen } = await import('@tauri-apps/api/event');
+        unlisten = await listen<DownloadProgress>('ntscvm://download-progress', (evt) => {
+          onProgress(evt.payload);
+        });
+      }
+      try {
+        return await tauriInvoke<RuntimeState>('cmd_upgrade_to_desktop');
+      } finally {
+        unlisten?.();
+      }
     }
     await new Promise((r) => setTimeout(r, 350));
     mockConfig.tier = 'desktop';
@@ -366,9 +379,14 @@ export const ipc = {
     return { ...mockRuntime };
   },
 
-  async addPortForward(rule: Omit<PortForwardRule, 'id'>): Promise<PortForwardRule> {
+  async addPortForward(
+    rule: Omit<PortForwardRule, 'id'>,
+    confirmLan = false
+  ): Promise<PortForwardRule> {
     if (isTauriRuntime()) {
-      return tauriInvoke<PortForwardRule>('cmd_port_add', { rule });
+      return tauriInvoke<PortForwardRule>('cmd_port_add', {
+        rule: { ...rule, confirm_lan: confirmLan },
+      });
     }
     const created: PortForwardRule = {
       ...rule,

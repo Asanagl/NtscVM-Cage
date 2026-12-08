@@ -276,7 +276,16 @@ fn check_qemu_runtime(paths: &AppPaths) -> DoctorCheck {
         };
     }
 
-    match Command::new(&qemu_bin).arg("--version").output() {
+    let mut cmd = Command::new(&qemu_bin);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match cmd.output() {
         Ok(out) if out.status.success() => {
             let first_line = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -376,7 +385,8 @@ fn read_registry_string(
         return None;
     }
 
-    let mut buf = vec![0u16; (size_bytes as usize) / 2];
+    let mut buf = vec![0u16; (size_bytes as usize).div_ceil(2)];
+    let mut buf_bytes = (buf.len() * 2) as u32;
     let status = unsafe {
         RegGetValueW(
             hkey,
@@ -385,7 +395,7 @@ fn read_registry_string(
             RRF_RT_REG_SZ,
             ptr::null_mut(),
             buf.as_mut_ptr().cast(),
-            &mut size_bytes,
+            &mut buf_bytes,
         )
     };
     unsafe {
@@ -444,7 +454,9 @@ fn detect_webview2_version() -> Option<String> {
 fn detect_whpx_available() -> bool {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
 
     type WhvGetCapabilityFn = unsafe extern "system" fn(
         capability_code: u32,
@@ -454,7 +466,7 @@ fn detect_whpx_available() -> bool {
     ) -> i32;
 
     let dll_name = to_wide("WinHvPlatform.dll");
-    let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    let module = unsafe { LoadLibraryExW(dll_name.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module == 0 {
         return false;
     }
@@ -462,18 +474,19 @@ fn detect_whpx_available() -> bool {
     let proc = unsafe { GetProcAddress(module, b"WHvGetCapability\0".as_ptr()) };
     let available = if let Some(func_ptr) = proc {
         let get_cap: WhvGetCapabilityFn = unsafe { std::mem::transmute(func_ptr) };
-        let mut present: u32 = 0;
+        // WHV_CAPABILITY is an 8-byte union; pass a full u64 buffer.
+        let mut capability: u64 = 0;
         let mut written: u32 = 0;
         // WHvCapabilityCodeHypervisorPresent = 0x00000000
         let hr = unsafe {
             get_cap(
                 0,
-                std::ptr::addr_of_mut!(present).cast::<c_void>(),
-                std::mem::size_of::<u32>() as u32,
+                std::ptr::addr_of_mut!(capability).cast::<c_void>(),
+                std::mem::size_of::<u64>() as u32,
                 &mut written,
             )
         };
-        hr == 0 && present != 0
+        hr == 0 && (capability & 0xFFFF_FFFF) != 0
     } else {
         false
     };

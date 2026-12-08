@@ -35,6 +35,23 @@ async def test_files_list_upload_download_and_traversal_guard(tmp_path: Path) ->
         ls_data = await r_ls.json()
         assert [e["name"] for e in ls_data["entries"]] == ["test.pcapng"]
 
+        # /home/ntsc/ prefix normalization
+        r_ls_abs = await client.get("/v1/files?path=/home/ntsc/captures", headers=headers)
+        assert r_ls_abs.status == 200
+        assert [e["name"] for e in (await r_ls_abs.json())["entries"]] == ["test.pcapng"]
+
+        # Dangling / out-of-root symlinks must not crash list_directory (skip if OS disallows symlinks)
+        outside_file = tmp_path / "outside.txt"
+        outside_file.write_text("secret", encoding="utf-8")
+        try:
+            (home / "captures" / "dangling").symlink_to(home / "captures" / "does-not-exist")
+            (home / "captures" / "escape").symlink_to(outside_file)
+            r_ls_sym = await client.get("/v1/files?path=captures", headers=headers)
+            assert r_ls_sym.status == 200
+            assert [e["name"] for e in (await r_ls_sym.json())["entries"]] == ["test.pcapng"]
+        except OSError:
+            pass
+
         # Download file
         r_dl = await client.get("/v1/files/download?path=captures/test.pcapng", headers=headers)
         assert r_dl.status == 200

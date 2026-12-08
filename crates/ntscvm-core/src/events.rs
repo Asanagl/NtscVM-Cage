@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use chrono::Utc;
 use regex::Regex;
@@ -9,8 +10,9 @@ use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::arch::{CoreError, CoreResult, DoctorReport, RuntimeState};
+use crate::arch::{CoreError, CoreResult, DoctorReport, FwCfgPayload, RuntimeState};
 use crate::paths::AppPaths;
+use crate::secrets::SecretsStore;
 
 /// Structured JSONL event written to `%USERPROFILE%\.ntscvm-cage\logs\events.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,32 +50,85 @@ pub fn append_event(
     Ok(())
 }
 
-/// Scrub Bearer tokens, agent_token/vnc_password/rdp_password JSON fields, and SSH private keys
-/// from arbitrary text before writing it into a diagnostic bundle.
-pub fn sanitize_text(input: &str) -> String {
-    let patterns = [
-        (r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{8,}", "${1}[REDACTED]"),
-        (
-            r#"(?i)("(?:agent_token|vnc_password|rdp_password|token|password)"\s*:\s*")[^"]*(")"#,
-            "${1}[REDACTED]${2}",
-        ),
-        (
-            r"(?i)([?&]token=)[^&\s\x22']+",
-            "${1}[REDACTED]",
-        ),
-        (
-            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-            "[REDACTED PRIVATE KEY]",
-        ),
-    ];
+fn redaction_rules() -> &'static [(Regex, &'static str)] {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        vec![
+            (
+                Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}").unwrap(),
+                "${1}[REDACTED]",
+            ),
+            (
+                Regex::new(
+                    r#"(?i)(\\?"(?:agent_token|vnc_password|rdp_password|token|password)\\?"\s*:\s*\\?")[^"\\]*(\\?")"#,
+                )
+                .unwrap(),
+                "${1}[REDACTED]${2}",
+            ),
+            (
+                Regex::new(r"(?i)([?&]token=)[^&\s\x22'\\]+").unwrap(),
+                "${1}[REDACTED]",
+            ),
+            (
+                Regex::new(
+                    r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+                )
+                .unwrap(),
+                "[REDACTED PRIVATE KEY]",
+            ),
+        ]
+    })
+}
 
+/// Scrub Bearer tokens, agent_token/vnc_password/rdp_password JSON fields (including escaped
+/// JSON strings inside JSONL), query `?token=...`, and SSH private keys from arbitrary text.
+pub fn sanitize_text(input: &str) -> String {
     let mut out = input.to_string();
-    for (pat, repl) in patterns {
-        if let Ok(re) = Regex::new(pat) {
-            out = re.replace_all(&out, repl).into_owned();
+    for (re, repl) in redaction_rules() {
+        out = re.replace_all(&out, *repl).into_owned();
+    }
+    out
+}
+
+fn sanitize_with_literals(input: &str, literals: &[String]) -> String {
+    let mut out = sanitize_text(input);
+    for secret in literals {
+        if secret.len() >= 6 {
+            out = out.replace(secret, "[REDACTED]");
         }
     }
     out
+}
+
+fn collect_active_secret_literals(paths: &AppPaths) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if let Ok(raw) = fs::read_to_string(paths.secrets_file()) {
+        if let Ok(store) = serde_json::from_str::<SecretsStore>(&raw) {
+            if !store.vnc_password.is_empty() {
+                secrets.push(store.vnc_password);
+            }
+            if !store.rdp_password.is_empty() {
+                secrets.push(store.rdp_password);
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(paths.runtime_state_file()) {
+        if let Ok(rt) = serde_json::from_str::<RuntimeState>(&raw) {
+            if let Some(tok) = rt.agent_token {
+                if !tok.is_empty() {
+                    secrets.push(tok);
+                }
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(paths.fw_cfg_file()) {
+        if let Ok(fw) = serde_json::from_str::<FwCfgPayload>(&raw) {
+            if !fw.agent_token.is_empty() {
+                secrets.push(fw.agent_token);
+            }
+        }
+    }
+    secrets
 }
 
 /// Export a sanitized diagnostic zip archive (`docs/architecture-contracts.md` §1.4).
@@ -83,12 +138,12 @@ pub fn sanitize_text(input: &str) -> String {
 /// - `ssh/id_ed25519`
 /// - `vm/fw_cfg.json`
 ///
-/// Includes (sanitized):
+/// Includes (regex + literal secret scrubbed):
 /// - `doctor.json` (if provided)
 /// - `config.json`
-/// - `runtime.json` (with `agent_token` redacted)
-/// - `logs/events.jsonl` (secret-scrubbed)
-/// - `vm/serial.log` (last 512 KiB, secret-scrubbed)
+/// - `runtime.json` (with `agent_token` and any secret in `error_message` redacted)
+/// - `logs/events.jsonl`
+/// - `vm/serial.log` (last 512 KiB)
 pub fn export_diagnostic_bundle(
     paths: &AppPaths,
     dest_zip: &Path,
@@ -98,6 +153,8 @@ pub fn export_diagnostic_bundle(
         fs::create_dir_all(parent)?;
     }
 
+    let secret_literals = collect_active_secret_literals(paths);
+
     let file = fs::File::create(dest_zip)?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -105,7 +162,7 @@ pub fn export_diagnostic_bundle(
     if let Some(report) = doctor {
         zip.start_file("doctor.json", options)
             .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
-        let json = serde_json::to_string_pretty(report)?;
+        let json = sanitize_with_literals(&serde_json::to_string_pretty(report)?, &secret_literals);
         zip.write_all(json.as_bytes())?;
     }
 
@@ -113,15 +170,16 @@ pub fn export_diagnostic_bundle(
         let raw = fs::read_to_string(paths.config_file())?;
         zip.start_file("config.json", options)
             .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
-        zip.write_all(sanitize_text(&raw).as_bytes())?;
+        zip.write_all(sanitize_with_literals(&raw, &secret_literals).as_bytes())?;
     }
 
     if paths.runtime_state_file().is_file() {
         let raw = fs::read_to_string(paths.runtime_state_file())?;
-        let sanitized_json = match serde_json::from_str::<RuntimeState>(&raw) {
+        let base_json = match serde_json::from_str::<RuntimeState>(&raw) {
             Ok(rt) => serde_json::to_string_pretty(&rt.sanitized())?,
-            Err(_) => sanitize_text(&raw),
+            Err(_) => raw,
         };
+        let sanitized_json = sanitize_with_literals(&base_json, &secret_literals);
         zip.start_file("runtime.json", options)
             .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
         zip.write_all(sanitized_json.as_bytes())?;
@@ -131,7 +189,7 @@ pub fn export_diagnostic_bundle(
         let raw = fs::read_to_string(paths.events_log_file())?;
         zip.start_file("logs/events.jsonl", options)
             .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
-        zip.write_all(sanitize_text(&raw).as_bytes())?;
+        zip.write_all(sanitize_with_literals(&raw, &secret_literals).as_bytes())?;
     }
 
     if paths.serial_log_file().is_file() {
@@ -145,7 +203,7 @@ pub fn export_diagnostic_bundle(
         let text = String::from_utf8_lossy(slice);
         zip.start_file("vm/serial.log", options)
             .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
-        zip.write_all(sanitize_text(&text).as_bytes())?;
+        zip.write_all(sanitize_with_literals(&text, &secret_literals).as_bytes())?;
     }
 
     zip.finish()
@@ -160,19 +218,34 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn diagnostic_bundle_strips_secrets_and_excludes_private_files() {
+    fn diagnostic_bundle_strips_secrets_escaped_json_and_error_message() {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::with_data_dir(dir.path(), None);
         paths.ensure_dirs().unwrap();
 
         // Populate sensitive files that MUST NOT appear in the bundle.
-        fs::write(paths.secrets_file(), r#"{"vnc_password":"SUPER_SECRET_VNC"}"#).unwrap();
-        fs::write(paths.ssh_private_key(), "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----").unwrap();
-        fs::write(paths.fw_cfg_file(), r#"{"agent_token":"FWCFG_SECRET_TOKEN"}"#).unwrap();
+        fs::write(
+            paths.secrets_file(),
+            r#"{"vnc_password":"SUPER_SECRET_VNC","rdp_password":"SUPER_SECRET_RDP"}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.ssh_private_key(),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET\n-----END OPENSSH PRIVATE KEY-----",
+        )
+        .unwrap();
+        fs::write(
+            paths.fw_cfg_file(),
+            r#"{"schema_version":1,"agent_token":"FWCFG_SECRET_TOKEN"}"#,
+        )
+        .unwrap();
 
-        // Populate files that MUST appear sanitized.
+        // Populate files that MUST appear sanitized (including error_message & escaped JSON).
         let rt = RuntimeState {
             agent_token: Some("abc123deadbeef9999".into()),
+            error_message: Some(
+                "failed calling ws://127.0.0.1:7700/v1/pty?token=ERR_QUERY_SECRET with SUPER_SECRET_VNC".into(),
+            ),
             ..Default::default()
         };
         fs::write(paths.runtime_state_file(), serde_json::to_string(&rt).unwrap()).unwrap();
@@ -180,8 +253,8 @@ mod tests {
             &paths,
             "info",
             "agent",
-            "called with Authorization: Bearer abc123deadbeef9999 and ?token=xyz987654321",
-            serde_json::json!({"agent_token": "abc123deadbeef9999"}),
+            r#"raw payload: {"agent_token":"ESCAPED_JSON_SECRET"} Bearer abc+/=12345678 ?token=xyz987654321"#,
+            serde_json::json!({"agent_token": "abc123deadbeef9999", "note": "FWCFG_SECRET_TOKEN"}),
         )
         .unwrap();
 
@@ -199,7 +272,11 @@ mod tests {
             assert!(!content.contains("abc123deadbeef9999"));
             assert!(!content.contains("xyz987654321"));
             assert!(!content.contains("SUPER_SECRET_VNC"));
+            assert!(!content.contains("SUPER_SECRET_RDP"));
             assert!(!content.contains("FWCFG_SECRET_TOKEN"));
+            assert!(!content.contains("ERR_QUERY_SECRET"));
+            assert!(!content.contains("ESCAPED_JSON_SECRET"));
+            assert!(!content.contains("abc+/=12345678"));
         }
         assert!(!names.iter().any(|n| n.contains("secrets.json")));
         assert!(!names.iter().any(|n| n.contains("id_ed25519")));

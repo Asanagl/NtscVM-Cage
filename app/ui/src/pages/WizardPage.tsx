@@ -41,9 +41,12 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
 
   const runDoctor = async () => {
     setLoadingDoctor(true);
+    setErrorMsg(null);
     try {
       const report = await ipc.runDoctor();
       setDoctor(report);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingDoctor(false);
     }
@@ -332,7 +335,7 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || Boolean(doctor && !doctor.passed)}
             onClick={handleStartDownload}
             className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
           >

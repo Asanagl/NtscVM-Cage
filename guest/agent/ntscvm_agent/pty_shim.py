@@ -3,9 +3,40 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import signal
 import struct
-from typing import Protocol
+from typing import Any, Protocol
+
+if os.name == "posix":
+    import fcntl
+    import pty
+    import pwd
+    import termios
+
+
+def get_ntsc_identity() -> tuple[int, int, list[int], str, str] | None:
+    """Resolve (uid, gid, supplementary_gids, home_dir, shell) for user `ntsc` on POSIX."""
+    if os.name != "posix":
+        return None
+    try:
+        pw = pwd.getpwnam("ntsc")
+    except KeyError:
+        return None
+
+    try:
+        extra_gids = os.getgrouplist("ntsc", pw.pw_gid)
+    except Exception:
+        extra_gids = [pw.pw_gid]
+
+    shell = "/bin/bash" if os.path.exists("/bin/bash") else (pw.pw_shell or "/bin/sh")
+    return pw.pw_uid, pw.pw_gid, extra_gids, pw.pw_dir, shell
+
+
+def clamp_dimensions(cols: int, rows: int) -> tuple[int, int]:
+    """Clamp terminal dimensions to sane bounds [1, 500]."""
+    return max(1, min(500, int(cols))), max(1, min(500, int(rows)))
 
 
 class PtySession(Protocol):
@@ -48,7 +79,8 @@ class PosixPtySession:
             try:
                 return await fut
             except asyncio.CancelledError:
-                loop.remove_reader(self._master_fd)
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(self._master_fd)
                 raise
         return b""
 
@@ -59,10 +91,8 @@ class PosixPtySession:
     def resize(self, cols: int, rows: int) -> None:
         if self._closed:
             return
-        import fcntl
-        import termios
-
-        winsize = struct.pack("HHHH", max(1, rows), max(1, cols), 0, 0)
+        c, r = clamp_dimensions(cols, rows)
+        winsize = struct.pack("HHHH", r, c, 0, 0)
         fcntl.ioctl(self._master_fd, termios.TIOCSWINSZ, winsize)
 
     async def close(self) -> None:
@@ -74,11 +104,22 @@ class PosixPtySession:
         except OSError:
             pass
         if self._proc.returncode is None:
-            self._proc.terminate()
+            try:
+                os.killpg(self._proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                self._proc.terminate()
             try:
                 await asyncio.wait_for(self._proc.wait(), timeout=2.0)
             except asyncio.TimeoutError:
-                self._proc.kill()
+                try:
+                    os.killpg(self._proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    self._proc.kill()
+                await self._proc.wait()
 
 
 class PipeShellSession:
@@ -101,7 +142,7 @@ class PipeShellSession:
         await self._proc.stdin.drain()
 
     def resize(self, cols: int, rows: int) -> None:
-        self.last_size = (max(1, cols), max(1, rows))
+        self.last_size = clamp_dimensions(cols, rows)
 
     async def close(self) -> None:
         if self._closed:
@@ -115,6 +156,7 @@ class PipeShellSession:
                 await asyncio.wait_for(self._proc.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 self._proc.kill()
+                await self._proc.wait()
 
 
 async def spawn_pty_shell(
@@ -123,45 +165,54 @@ async def spawn_pty_shell(
     cwd: str | None = None,
 ) -> PtySession:
     """Spawn an interactive shell session (POSIX PTY on Linux, pipe shim on Windows)."""
+    c, r = clamp_dimensions(cols, rows)
     if os.name == "posix":
-        import pty
-        import pwd
-
         master_fd, slave_fd = pty.openpty()
         env = os.environ.copy()
         env.setdefault("TERM", "xterm-256color")
 
-        def _preexec() -> None:
-            os.setsid()
-            import fcntl
-            import termios
-
-            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-            try:
-                pw = pwd.getpwnam("ntsc")
-                os.setgid(pw.pw_gid)
-                os.setuid(pw.pw_uid)
-                env["HOME"] = pw.pw_dir
-                env["USER"] = "ntsc"
-                env["LOGNAME"] = "ntsc"
-            except KeyError:
-                pass
-
+        ident = get_ntsc_identity()
+        kwargs: dict[str, Any] = {}
         shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
         work_dir = cwd or ("/home/ntsc" if os.path.isdir("/home/ntsc") else "/")
-        proc = await asyncio.create_subprocess_exec(
-            shell,
-            "-l",
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            cwd=work_dir,
-            env=env,
-            preexec_fn=_preexec,
-        )
+
+        if ident is not None:
+            uid, gid, extra_gids, home_dir, shell = ident
+            env["HOME"] = home_dir
+            env["USER"] = "ntsc"
+            env["LOGNAME"] = "ntsc"
+            env["SHELL"] = shell
+            if cwd is None and os.path.isdir(home_dir):
+                work_dir = home_dir
+            if os.geteuid() == 0:
+                kwargs["user"] = uid
+                kwargs["group"] = gid
+                kwargs["extra_groups"] = extra_gids
+
+        def _setup_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                shell,
+                "-l",
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                cwd=work_dir,
+                env=env,
+                preexec_fn=_setup_ctty,
+                **kwargs,
+            )
+        except Exception:
+            os.close(slave_fd)
+            os.close(master_fd)
+            raise
+
         os.close(slave_fd)
         session = PosixPtySession(master_fd=master_fd, proc=proc)
-        session.resize(cols, rows)
+        session.resize(c, r)
         return session
 
     # Windows fallback for local development and pytest
@@ -174,5 +225,5 @@ async def spawn_pty_shell(
         cwd=cwd or os.getcwd(),
     )
     session = PipeShellSession(proc)
-    session.resize(cols, rows)
+    session.resize(c, r)
     return session

@@ -25,7 +25,7 @@
     "source": "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe",
     "license": "GPL-2.0-or-later",
     "archiveUrl": "https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/qemu-windows-amd64-11.1.0.zip",
-    "archiveSha256": "PENDING_RUNTIME_ARCHIVE_PUBLISH",
+    "archiveSha256": "ef5a6a1bef8d8e39dab99a7fa8d4aad2c0aa33ad7b31d00db26a34749df07515",
     "requiredFiles": [
       {
         "name": "qemu-system-x86_64.exe",

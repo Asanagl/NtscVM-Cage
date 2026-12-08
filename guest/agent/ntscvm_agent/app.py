@@ -6,16 +6,20 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import re
+import signal
+from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
 
 from .apt_mirror import ProbeFn, _default_probe, select_fastest_mirror
 from .auth import create_auth_middleware
-from .bootstrap import bootstrap_guest
+from .bootstrap import bootstrap_guest, ensure_first_boot_apt_mirror
 from .capture import CaptureManager
 from .config import RuntimeConfig
-from .desktop import DesktopManager
+from .desktop import DesktopManager, DesktopStartError
 from .files import (
     PathTraversalError,
     list_directory,
@@ -24,9 +28,25 @@ from .files import (
 )
 from .metrics import MetricsCollector
 from .proxy import apply_proxy
-from .pty_shim import spawn_pty_shell
+from .pty_shim import clamp_dimensions, get_ntsc_identity, spawn_pty_shell
 
 logger = logging.getLogger("ntscvm_agent.app")
+
+
+def _resolve_active_display(desktop: DesktopManager) -> str:
+    """Detect active X11 DISPLAY for ntsc desktop sessions (VNC :1 or xrdp :10+)."""
+    if desktop.state.mode == "vnc":
+        return ":1"
+    if desktop.state.mode == "xrdp":
+        x11_dir = Path("/tmp/.X11-unix")
+        if x11_dir.is_dir():
+            for sock in sorted(x11_dir.iterdir()):
+                if sock.name.startswith("X") and sock.name[1:].isdigit():
+                    num = int(sock.name[1:])
+                    if num >= 10:
+                        return f":{num}"
+        return ":10"
+    return ":1"
 
 
 def create_app(
@@ -45,7 +65,10 @@ def create_app(
     )
 
     desktop = desktop_manager or DesktopManager()
-    capture = capture_manager or CaptureManager(captures_dir=cfg.home_root / "captures")
+    capture = capture_manager or CaptureManager(
+        captures_dir=cfg.home_root / "captures",
+        sys_net_root=cfg.sys_net_root,
+    )
     collector = metrics or MetricsCollector(
         proc_root=cfg.proc_root,
         sys_net_root=cfg.sys_net_root,
@@ -58,15 +81,30 @@ def create_app(
     app["metrics"] = collector
     app["mirror_probe_fn"] = mirror_probe_fn
     app["ready"] = not run_bootstrap
+    app["bg_tasks"] = set()
 
     if run_bootstrap:
         async def _on_startup(application: web.Application) -> None:
-            await bootstrap_guest(cfg)
+            await bootstrap_guest(cfg, run_apt_mirror=False)
             if cfg.desktop_mode in ("vnc", "novnc", "rdp", "xrdp"):
-                await desktop.start(cfg.desktop_mode)
+                try:
+                    await desktop.start(cfg.desktop_mode)
+                except Exception as exc:
+                    logger.warning("Initial desktop start skipped: %s", exc)
             application["ready"] = True
+            # Run first-boot APT mirror probe in background so /v1/healthz is never stalled
+            bg_task = asyncio.create_task(ensure_first_boot_apt_mirror(cfg))
+            application["bg_tasks"].add(bg_task)
+            bg_task.add_done_callback(application["bg_tasks"].discard)
+
+        async def _on_cleanup(application: web.Application) -> None:
+            for task in list(application["bg_tasks"]):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
         app.on_startup.append(_on_startup)
+        app.on_cleanup.append(_on_cleanup)
 
     # --- Routes ---
     app.router.add_get("/v1/healthz", handle_healthz)
@@ -106,6 +144,7 @@ async def handle_healthz(request: web.Request) -> web.Response:
     collector: MetricsCollector = request.app["metrics"]
     desktop: DesktopManager = request.app["desktop"]
     capture: CaptureManager = request.app["capture"]
+    await desktop.refresh_status()
     return web.json_response(
         {
             "ready": bool(request.app["ready"]),
@@ -113,7 +152,7 @@ async def handle_healthz(request: web.Request) -> web.Response:
             "cpu_percent": collector.read_cpu_percent(),
             "memory": collector.read_memory(),
             "disk": collector.read_disk(),
-            "network": collector.read_net_counters("eth0"),
+            "network": collector.read_net_counters(),
             "desktop": desktop.state.to_dict(),
             "capture": capture.status(),
             "listening_ports": collector.discover_listening_ports(),
@@ -122,8 +161,15 @@ async def handle_healthz(request: web.Request) -> web.Response:
 
 
 async def handle_pty_ws(request: web.Request) -> web.WebSocketResponse:
-    cols = int(request.query.get("cols", "80"))
-    rows = int(request.query.get("rows", "24"))
+    try:
+        raw_cols = int(request.query.get("cols", "80"))
+        raw_rows = int(request.query.get("rows", "24"))
+    except ValueError:
+        return web.json_response(
+            {"error": "bad_request", "message": "Invalid cols or rows query parameter"},
+            status=400,
+        )
+    cols, rows = clamp_dimensions(raw_cols, raw_rows)
 
     ws = web.WebSocketResponse(heartbeat=30.0)
     await ws.prepare(request)
@@ -155,8 +201,10 @@ async def handle_pty_ws(request: web.Request) -> web.WebSocketResponse:
                     try:
                         ctrl = json.loads(raw_text)
                         if isinstance(ctrl, dict) and ctrl.get("type") == "resize":
-                            new_cols = int(ctrl.get("cols", cols))
-                            new_rows = int(ctrl.get("rows", rows))
+                            new_cols, new_rows = clamp_dimensions(
+                                int(ctrl.get("cols", cols)),
+                                int(ctrl.get("rows", rows)),
+                            )
                             session.resize(new_cols, new_rows)
                             handled_control = True
                     except (json.JSONDecodeError, TypeError, ValueError):
@@ -186,20 +234,45 @@ async def handle_exec(request: web.Request) -> web.Response:
     timeout_sec = float(body.get("timeout_sec", 30.0))
     cwd = body.get("cwd")
     cfg: RuntimeConfig = request.app["cfg"]
+    desktop: DesktopManager = request.app["desktop"]
     work_dir = str(cwd) if cwd else (str(cfg.home_root) if cfg.home_root.is_dir() else None)
+
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", _resolve_active_display(desktop))
+    kwargs: dict[str, Any] = {}
+
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+        ident = get_ntsc_identity()
+        if ident is not None:
+            uid, gid, extra_gids, home_dir, shell = ident
+            env["HOME"] = home_dir
+            env["USER"] = "ntsc"
+            env["LOGNAME"] = "ntsc"
+            env["SHELL"] = shell
+            if os.geteuid() == 0:
+                kwargs["user"] = uid
+                kwargs["group"] = gid
+                kwargs["extra_groups"] = extra_gids
 
     proc = await asyncio.create_subprocess_shell(
         command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=work_dir,
+        env=env,
+        **kwargs,
     )
     timed_out = False
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
     except asyncio.TimeoutError:
         timed_out = True
-        proc.kill()
+        if os.name == "posix":
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
         stdout_b, stderr_b = await proc.communicate()
 
     return web.json_response(
@@ -220,6 +293,8 @@ async def handle_desktop_start(request: web.Request) -> web.Response:
         state = await desktop.start(mode)
     except ValueError as exc:
         return web.json_response({"error": "bad_request", "message": str(exc)}, status=400)
+    except DesktopStartError as exc:
+        return web.json_response({"error": "desktop_start_failed", "message": str(exc)}, status=500)
     return web.json_response(state.to_dict())
 
 
@@ -242,6 +317,8 @@ async def handle_desktop_mode(request: web.Request) -> web.Response:
         state = await desktop.switch_mode(mode)
     except ValueError as exc:
         return web.json_response({"error": "bad_request", "message": str(exc)}, status=400)
+    except DesktopStartError as exc:
+        return web.json_response({"error": "desktop_start_failed", "message": str(exc)}, status=500)
     return web.json_response(state.to_dict())
 
 
@@ -350,10 +427,11 @@ async def handle_files_download(request: web.Request) -> web.StreamResponse:
             {"error": "not_found", "message": f"File not found: {rel_path}"},
             status=404,
         )
+    safe_filename = re.sub(r'["\\\r\n]', "_", target.name)
     return web.FileResponse(
         path=target,
         headers={
-            "Content-Disposition": f'attachment; filename="{target.name}"',
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
         },
     )
 
@@ -364,9 +442,11 @@ async def handle_capture_start(request: web.Request) -> web.Response:
     try:
         result = await capture.start(
             name=body.get("name"),
-            interface=str(body.get("interface", "eth0")),
+            interface=body.get("interface"),
             bpf_filter=body.get("bpf_filter"),
         )
+    except ValueError as exc:
+        return web.json_response({"error": "bad_request", "message": str(exc)}, status=400)
     except RuntimeError as exc:
         return web.json_response({"error": "conflict", "message": str(exc)}, status=409)
     return web.json_response(result)

@@ -2293,6 +2293,7 @@ name = "ntscvm-cage-tauri"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "ntscvm-core",
  "serde",
  "serde_json",

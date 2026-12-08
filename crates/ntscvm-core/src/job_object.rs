@@ -85,7 +85,14 @@ mod imp {
         }
 
         /// Assign a raw Win32 process `HANDLE` (`*mut c_void`) to this Job Object.
-        pub fn assign_raw_handle(&self, raw_process_handle: *mut c_void) -> CoreResult<()> {
+        ///
+        /// # Safety
+        /// Caller must ensure `raw_process_handle` is either null (which returns an error)
+        /// or a valid open Win32 process handle owned/borrowed for the duration of the call.
+        pub(crate) unsafe fn assign_raw_handle(
+            &self,
+            raw_process_handle: *mut c_void,
+        ) -> CoreResult<()> {
             if raw_process_handle.is_null() {
                 return Err(CoreError::JobObjectError(
                     "cannot assign null process handle to Job Object".to_string(),
@@ -104,7 +111,8 @@ mod imp {
 
         /// Assign a `std::process::Child` to this Job Object.
         pub fn assign_std_child(&self, child: &std::process::Child) -> CoreResult<()> {
-            self.assign_raw_handle(child.as_raw_handle())
+            // SAFETY: `child.as_raw_handle()` is a live process handle owned by `child`.
+            unsafe { self.assign_raw_handle(child.as_raw_handle()) }
         }
 
         /// Assign a `tokio::process::Child` to this Job Object.
@@ -114,7 +122,8 @@ mod imp {
                     "tokio::process::Child has already exited or lacks an OS handle".to_string(),
                 )
             })?;
-            self.assign_raw_handle(raw)
+            // SAFETY: `raw` is a live process handle borrowed from `child`.
+            unsafe { self.assign_raw_handle(raw) }
         }
 
         /// Assign an existing process by PID to this Job Object.
@@ -146,8 +155,20 @@ mod imp {
             Ok(())
         }
 
+        /// Query whether a `std::process::Child` belongs to this Job Object.
+        pub fn contains_std_child(&self, child: &std::process::Child) -> CoreResult<bool> {
+            // SAFETY: `child.as_raw_handle()` is a live process handle owned by `child`.
+            unsafe { self.contains_raw_handle(child.as_raw_handle()) }
+        }
+
         /// Query whether the given raw process handle belongs to this Job Object.
-        pub fn contains_raw_handle(&self, raw_process_handle: *mut c_void) -> CoreResult<bool> {
+        ///
+        /// # Safety
+        /// Caller must ensure `raw_process_handle` is null or a valid open Win32 process handle.
+        pub(crate) unsafe fn contains_raw_handle(
+            &self,
+            raw_process_handle: *mut c_void,
+        ) -> CoreResult<bool> {
             if raw_process_handle.is_null() {
                 return Ok(false);
             }
@@ -209,7 +230,10 @@ mod imp {
             Ok(Self::default())
         }
 
-        pub fn assign_raw_handle(&self, raw_process_handle: *mut c_void) -> CoreResult<()> {
+        pub(crate) unsafe fn assign_raw_handle(
+            &self,
+            raw_process_handle: *mut c_void,
+        ) -> CoreResult<()> {
             if raw_process_handle.is_null() {
                 return Err(CoreError::JobObjectError(
                     "cannot assign null process handle".to_string(),
@@ -236,7 +260,15 @@ mod imp {
             Ok(())
         }
 
-        pub fn contains_raw_handle(&self, raw_process_handle: *mut c_void) -> CoreResult<bool> {
+        pub fn contains_std_child(&self, child: &std::process::Child) -> CoreResult<bool> {
+            Ok(child.id() > 0)
+        }
+
+        #[allow(dead_code)]
+        pub(crate) unsafe fn contains_raw_handle(
+            &self,
+            raw_process_handle: *mut c_void,
+        ) -> CoreResult<bool> {
             Ok(!raw_process_handle.is_null())
         }
 
@@ -262,7 +294,7 @@ mod tests {
     #[test]
     fn create_and_drop_job_object_cleanly() {
         let job = JobObject::new().expect("JobObject::new should succeed");
-        assert!(job.assign_raw_handle(std::ptr::null_mut()).is_err());
+        assert!(unsafe { job.assign_raw_handle(std::ptr::null_mut()) }.is_err());
         drop(job);
     }
 
@@ -288,8 +320,7 @@ mod tests {
         job.assign_std_child(&child)
             .expect("assign child to JobObject");
         assert!(
-            job.contains_raw_handle(child.as_raw_handle())
-                .expect("IsProcessInJob")
+            unsafe { job.contains_raw_handle(child.as_raw_handle()) }.expect("IsProcessInJob")
         );
 
         let started = Instant::now();

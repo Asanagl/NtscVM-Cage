@@ -15,16 +15,18 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Resolve default paths, honoring `NTSCVM_DATA_DIR` if set.
+    /// Resolve default paths, honoring non-empty `NTSCVM_DATA_DIR` if set.
     pub fn discover(custom_storage_dir: Option<PathBuf>) -> io::Result<Self> {
-        let data_dir = if let Ok(override_dir) = env::var("NTSCVM_DATA_DIR") {
-            PathBuf::from(override_dir)
-        } else {
-            default_user_data_dir()?
+        let data_dir = match env::var("NTSCVM_DATA_DIR") {
+            Ok(override_dir) if !override_dir.trim().is_empty() => {
+                PathBuf::from(override_dir.trim())
+            }
+            _ => default_user_data_dir()?,
         };
         Ok(Self {
             data_dir,
-            storage_dir: custom_storage_dir.filter(|p| !p.as_os_str().is_empty()),
+            storage_dir: custom_storage_dir
+                .filter(|p| !p.to_string_lossy().trim().is_empty()),
         })
     }
 
@@ -32,7 +34,8 @@ impl AppPaths {
     pub fn with_data_dir(data_dir: impl Into<PathBuf>, storage_dir: Option<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
-            storage_dir: storage_dir.filter(|p| !p.as_os_str().is_empty()),
+            storage_dir: storage_dir
+                .filter(|p| !p.to_string_lossy().trim().is_empty()),
         }
     }
 
@@ -146,26 +149,30 @@ impl AppPaths {
     /// Locate the bundled QEMU runtime directory (`qemu-system-x86_64.exe` and `qemu-img.exe`).
     ///
     /// Search order:
-    /// 1. `NTSCVM_RUNTIME_DIR` environment variable
+    /// 1. Non-empty `NTSCVM_RUNTIME_DIR` environment variable
     /// 2. `<exe_dir>/runtime/qemu` or `<exe_dir>/resources/runtime/qemu`
-    /// 3. `<cwd>/runtime/qemu`
-    /// 4. Parent directories of `<exe_dir>` containing `runtime/qemu` (for `target/debug` dev runs)
+    /// 3. Parent directories of `<exe_dir>` containing `runtime/qemu` (for `target/debug` / `target/release` workspace runs)
+    /// 4. `<cwd>/runtime/qemu` (debug builds only, preventing CWD binary hijacking in release)
     pub fn find_qemu_runtime_dir(&self) -> Option<PathBuf> {
         let mut candidates = Vec::new();
         if let Ok(env_dir) = env::var("NTSCVM_RUNTIME_DIR") {
-            let p = PathBuf::from(env_dir);
-            candidates.push(p.join("qemu"));
-            candidates.push(p);
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                candidates.push(p.join("qemu"));
+                candidates.push(p);
+            }
         }
         if let Ok(exe) = env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 candidates.push(exe_dir.join("runtime").join("qemu"));
                 candidates.push(exe_dir.join("resources").join("runtime").join("qemu"));
-                for ancestor in exe_dir.ancestors().take(5) {
+                for ancestor in exe_dir.ancestors().skip(1).take(5) {
                     candidates.push(ancestor.join("runtime").join("qemu"));
                 }
             }
         }
+        #[cfg(debug_assertions)]
         if let Ok(cwd) = env::current_dir() {
             candidates.push(cwd.join("runtime").join("qemu"));
         }
@@ -189,9 +196,10 @@ impl AppPaths {
     /// Migrate heavy storage directories (`images/`, `vm/`, `downloads/`) to a new root directory.
     ///
     /// Uses copy-then-verify-then-remove so cross-volume moves (e.g., `C:` -> `D:`) work safely
-    /// on Windows. Returns an updated `AppPaths` pointing to the new storage root.
+    /// on Windows. Rejects migrating into a subdirectory or ancestor of the current storage root.
     pub fn migrate_storage_dir(&self, new_storage_root: &Path) -> io::Result<AppPaths> {
         let old_root = self.storage_root().to_path_buf();
+        fs::create_dir_all(&old_root)?;
         fs::create_dir_all(new_storage_root)?;
 
         let old_canon = fs::canonicalize(&old_root).unwrap_or(old_root.clone());
@@ -199,6 +207,16 @@ impl AppPaths {
             .unwrap_or_else(|_| new_storage_root.to_path_buf());
         if old_canon == new_canon {
             return Ok(self.clone());
+        }
+        if new_canon.starts_with(&old_canon) || old_canon.starts_with(&new_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "target storage directory ({}) must not be nested inside or contain the current storage root ({})",
+                    new_canon.display(),
+                    old_canon.display()
+                ),
+            ));
         }
 
         for sub in ["images", "vm", "downloads"] {
@@ -292,13 +310,9 @@ mod tests {
 
     #[test]
     fn ensure_dirs_and_migrate_storage() {
-        let base = env::temp_dir().join(format!(
-            "ntscvm-paths-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let data_dir = base.join("data");
-        let new_storage = base.join("d-drive");
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let new_storage = dir.path().join("d-drive");
 
         let paths = AppPaths::with_data_dir(&data_dir, None);
         paths.ensure_dirs().unwrap();
@@ -317,7 +331,17 @@ mod tests {
         );
         assert!(!data_dir.join("images").exists());
         assert!(!data_dir.join("vm").exists());
+    }
 
-        let _ = fs::remove_dir_all(&base);
+    #[test]
+    fn migrate_storage_rejects_nested_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let nested = data_dir.join("sub");
+        let paths = AppPaths::with_data_dir(&data_dir, None);
+        paths.ensure_dirs().unwrap();
+
+        let err = paths.migrate_storage_dir(&nested).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -34,12 +34,18 @@ export const App: React.FC<{ initialPage?: NavPage }> = ({ initialPage }) => {
   const { t, i18n } = useTranslation();
   const [page, setPage] = useState<NavPage>(initialPage ?? 'overview');
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    const snap = await ipc.getSnapshot();
-    setSnapshot(snap);
-    if (!initialPage && snap.runtime.state === 'Uninitialized') {
-      setPage('wizard');
+    try {
+      const snap = await ipc.getSnapshot();
+      setSnapshot(snap);
+      setLoadError(null);
+      if (!initialPage && snap.runtime.state === 'Uninitialized') {
+        setPage('wizard');
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err));
     }
   }, [initialPage]);
 
@@ -147,6 +153,19 @@ export const App: React.FC<{ initialPage?: NavPage }> = ({ initialPage }) => {
           </div>
         )}
         <div className="flex-1 overflow-y-auto p-6">
+          {loadError && !snapshot && (
+            <div className="mx-auto max-w-lg rounded-xl border border-rose-500/40 bg-rose-950/30 p-5 text-sm text-rose-200 space-y-3">
+              <div className="font-semibold">Failed to load VM state</div>
+              <div className="font-mono-code text-xs text-rose-300/90">{loadError}</div>
+              <button
+                type="button"
+                onClick={refresh}
+                className="rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-100 hover:bg-rose-500/30"
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {page === 'wizard' && (
             <WizardPage
               onComplete={async () => {
@@ -162,9 +181,15 @@ export const App: React.FC<{ initialPage?: NavPage }> = ({ initialPage }) => {
               onNavigatePorts={() => setPage('ports')}
             />
           )}
-          {page === 'terminal' && snapshot && <TerminalPage snapshot={snapshot} />}
-          {page === 'desktop' && snapshot && (
-            <DesktopPage snapshot={snapshot} onRefresh={refresh} />
+          {snapshot && (
+            <div className={page === 'terminal' ? 'block' : 'hidden'}>
+              <TerminalPage snapshot={snapshot} />
+            </div>
+          )}
+          {snapshot && (
+            <div className={page === 'desktop' ? 'block' : 'hidden'}>
+              <DesktopPage snapshot={snapshot} onRefresh={refresh} />
+            </div>
           )}
           {page === 'ports' && snapshot && (
             <PortsPage snapshot={snapshot} onRefresh={refresh} />

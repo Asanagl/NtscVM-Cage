@@ -14,8 +14,8 @@ import {
   Waves,
 } from 'lucide-react';
 import { NoVncCanvas, type NoVncCanvasHandle } from '../components/NoVncCanvas';
-import { ipc } from '../lib/ipc';
-import type { AppSnapshot } from '../lib/types';
+import { formatBytes, ipc } from '../lib/ipc';
+import type { AppSnapshot, DownloadProgress } from '../lib/types';
 
 interface DesktopPageProps {
   snapshot: AppSnapshot;
@@ -31,17 +31,23 @@ export const DesktopPage: React.FC<DesktopPageProps> = ({ snapshot, onRefresh })
   const [showClipboard, setShowClipboard] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [upgradeProgress, setUpgradeProgress] = useState<DownloadProgress | null>(null);
 
-  const isDesktopTier = snapshot.runtime.tier === 'desktop';
+  const isDesktopTier =
+    snapshot.config.tier === 'desktop' || snapshot.runtime.tier === 'desktop';
   const running = snapshot.runtime.state === 'Running';
-  const vncActive = Boolean(snapshot.health?.desktop_running && snapshot.health?.desktop_mode === 'vnc');
+  const desktopActive = Boolean(snapshot.health?.desktop_running);
+  const vncActive = Boolean(
+    snapshot.health?.desktop_running && snapshot.health?.desktop_mode === 'vnc'
+  );
   const novncUrl = ipc.getNoVncWsUrl(snapshot.runtime);
 
   const handleUpgrade = async () => {
     setBusy(true);
     setNotice(null);
+    setUpgradeProgress(null);
     try {
-      await ipc.upgradeToDesktop();
+      await ipc.upgradeToDesktop((p) => setUpgradeProgress(p));
       await onRefresh();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
@@ -65,9 +71,12 @@ export const DesktopPage: React.FC<DesktopPageProps> = ({ snapshot, onRefresh })
 
   const handleStopDesktop = async () => {
     setBusy(true);
+    setNotice(null);
     try {
       await ipc.stopDesktop();
       await onRefresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -79,7 +88,7 @@ export const DesktopPage: React.FC<DesktopPageProps> = ({ snapshot, onRefresh })
     try {
       const cmd = await ipc.openNativeRdp();
       await onRefresh();
-      setNotice(`Launched RDP: ${cmd}`);
+      setNotice(`Launched RDP: ${cmd} (Login as user "ntsc" in xrdp dialog)`);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -88,12 +97,17 @@ export const DesktopPage: React.FC<DesktopPageProps> = ({ snapshot, onRefresh })
   };
 
   const handleQuickLaunch = async (app: 'wireshark' | 'firefox') => {
+    setNotice(null);
     const cmd =
       app === 'wireshark'
-        ? 'DISPLAY=:1 nohup wireshark >/dev/null 2>&1 &'
-        : 'DISPLAY=:1 nohup firefox-esr >/dev/null 2>&1 &';
-    await ipc.execInGuest(cmd);
-    setNotice(`Launched ${app}`);
+        ? 'nohup wireshark >/dev/null 2>&1 &'
+        : 'nohup firefox-esr >/dev/null 2>&1 &';
+    try {
+      await ipc.execInGuest(cmd);
+      setNotice(`Launched ${app} (as non-root user ntsc)`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
   };
 
   // Base Tier -> Seamless Upgrade CTA View
@@ -157,6 +171,37 @@ export const DesktopPage: React.FC<DesktopPageProps> = ({ snapshot, onRefresh })
             </div>
           )}
 
+          {upgradeProgress && (
+            <div className="mt-4 space-y-1.5 rounded-lg border border-slate-800 bg-slate-950 p-3 text-xs">
+              <div className="flex justify-between text-slate-300">
+                <span>{upgradeProgress.mirror_name || upgradeProgress.phase}</span>
+                <span className="font-mono-code text-cyan-300">
+                  {formatBytes(upgradeProgress.downloaded_bytes)} /{' '}
+                  {formatBytes(upgradeProgress.total_bytes)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-cyan-400 transition-all"
+                  style={{
+                    width: `${
+                      upgradeProgress.total_bytes > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (upgradeProgress.downloaded_bytes /
+                                upgradeProgress.total_bytes) *
+                                100
+                            )
+                          )
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
           <div className="mt-6">
             <button
               type="button"
@@ -185,7 +230,7 @@ export const DesktopPage: React.FC<DesktopPageProps> = ({ snapshot, onRefresh })
       {/* Desktop Control Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/90 px-3 py-2">
         <div className="flex flex-wrap items-center gap-2">
-          {!vncActive ? (
+          {!desktopActive ? (
             <button
               type="button"
               disabled={!running || busy}

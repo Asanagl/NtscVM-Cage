@@ -1,6 +1,6 @@
 [Unit]
 Description=NtscVM-Cage Guest Agent
-Documentation=https://github.com/ntscvm-cage/ntscvm-cage
+Documentation=https://github.com/Asanagl/NtscVM-Cage
 ConditionPathExists=/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw
 After=network-online.target local-fs.target
 Wants=network-online.target

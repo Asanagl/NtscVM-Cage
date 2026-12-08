@@ -285,12 +285,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ snapshot, onRefresh 
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  await ipc.resetSystem();
-                  return 'system.qcow2 rebuilt (/home/ntsc preserved)';
-                })
-              }
+              onClick={() => {
+                if (window.confirm(t('overview.resetConfirm'))) {
+                  run(async () => {
+                    await ipc.resetSystem();
+                    return 'system.qcow2 rebuilt (/home/ntsc preserved)';
+                  });
+                }
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
             >
               <RotateCcw className="h-3.5 w-3.5" />

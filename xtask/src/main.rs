@@ -91,6 +91,8 @@ enum Commands {
         #[arg(long, default_value = "0.1.0")]
         version: String,
     },
+    /// Package verified runtime/qemu/ into target/bundle/qemu-windows-amd64-<ver>.zip and print SHA-256
+    PackageQemuRuntime,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
@@ -233,6 +235,7 @@ fn main() -> Result<()> {
             self_sign_dev,
         ),
         Commands::PackagePortable { version } => cmd_package_portable(&root, &version),
+        Commands::PackageQemuRuntime => cmd_package_qemu_runtime(&root),
     }
 }
 
@@ -390,21 +393,7 @@ fn cmd_fetch_runtime(root: &Path, from_local: Option<&Path>, force: bool) -> Res
                 actual_sha
             );
         }
-        let status = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                    archive_path.display(),
-                    dest_dir.display()
-                ),
-            ])
-            .status()
-            .context("failed to extract runtime archive via Expand-Archive")?;
-        if !status.success() {
-            bail!("Expand-Archive failed with status {status}");
-        }
+        extract_zip(&archive_path, &dest_dir)?;
         "online".to_string()
     };
 
@@ -798,6 +787,10 @@ fn load_nocloud_assets(
         let tar_path = work_abs.join("agent.tar.gz");
         let status = Command::new("tar")
             .args([
+                "--exclude=.pytest_cache",
+                "--exclude=__pycache__",
+                "--exclude=.venv",
+                "--exclude=tests",
                 "-czf",
                 &tar_path.to_string_lossy(),
                 "-C",
@@ -1022,6 +1015,82 @@ fn find_windows_sdk_tool(tool_name: &str) -> Result<PathBuf> {
     bail!("{} not found under {}\\*\\x64\\", tool_name, kits_bin.display())
 }
 
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn ps_single_quote_escape(input: &str) -> String {
+    input.replace('\'', "''")
+}
+
+fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = dest_dir.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+        }
+    }
+    Ok(())
+}
+
+fn zip_dir_recursive(src_dir: &Path, zip_path: &Path) -> Result<()> {
+    if let Some(parent) = zip_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if zip_path.exists() {
+        fs::remove_file(zip_path)?;
+    }
+    let file = File::create(zip_path)?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    fn walk(
+        base: &Path,
+        current: &Path,
+        writer: &mut zip::ZipWriter<File>,
+        options: zip::write::SimpleFileOptions,
+    ) -> Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(current)?.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path.strip_prefix(base)?;
+            let name = rel.to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                writer.add_directory(format!("{name}/"), options)?;
+                walk(base, &path, writer, options)?;
+            } else {
+                writer.start_file(name, options)?;
+                let mut f = File::open(&path)?;
+                std::io::copy(&mut f, writer)?;
+            }
+        }
+        Ok(())
+    }
+
+    walk(src_dir, src_dir, &mut writer, options)?;
+    writer.finish()?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_package_msix(
     root: &Path,
@@ -1035,6 +1104,7 @@ fn cmd_package_msix(
     cert_sha1: Option<&str>,
     self_sign_dev: bool,
 ) -> Result<()> {
+    let deps = load_dependencies(root)?;
     let staging = root.join("target").join("msix-staging");
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
@@ -1069,11 +1139,13 @@ fn cmd_package_msix(
     }
     fs::copy(&cli_src, staging.join("ntscvm.exe"))?;
 
-    // 3. QEMU runtime & manifests
+    // 3. Verify & stage QEMU runtime + manifests
     let qemu_src = root.join("runtime").join("qemu");
     if !qemu_src.is_dir() {
         bail!("QEMU runtime not found at {}", qemu_src.display());
     }
+    verify_runtime_dir(&qemu_src, &deps.qemu_runtime)
+        .context("runtime/qemu SHA-256 verification failed before MSIX packaging")?;
     copy_dir_recursive(&qemu_src, &staging.join("runtime").join("qemu"))?;
     fs::copy(root.join("images-manifest.json"), staging.join("images-manifest.json"))?;
     fs::copy(root.join("dependencies.json"), staging.join("dependencies.json"))?;
@@ -1093,23 +1165,23 @@ fn cmd_package_msix(
         fs::copy(&src, staging.join("Assets").join(asset))?;
     }
 
-    // 5. Render AppxManifest.xml
+    // 5. Render AppxManifest.xml with XML escaping
     let tpl_path = root.join("packaging").join("msix").join("AppxManifest.xml.tpl");
     let tpl = fs::read_to_string(&tpl_path)
         .with_context(|| format!("failed to read {}", tpl_path.display()))?;
     let rendered = tpl
-        .replace("{{IDENTITY_NAME}}", identity_name)
-        .replace("{{PUBLISHER}}", publisher)
-        .replace("{{DISPLAY_NAME}}", display_name)
-        .replace("{{PUBLISHER_DISPLAY_NAME}}", publisher_display_name)
-        .replace("{{VERSION_4PART}}", version);
+        .replace("{{IDENTITY_NAME}}", &xml_escape(identity_name))
+        .replace("{{PUBLISHER}}", &xml_escape(publisher))
+        .replace("{{DISPLAY_NAME}}", &xml_escape(display_name))
+        .replace("{{PUBLISHER_DISPLAY_NAME}}", &xml_escape(publisher_display_name))
+        .replace("{{VERSION_4PART}}", &xml_escape(version));
     fs::write(staging.join("AppxManifest.xml"), rendered)?;
 
     // 6. Pack with makeappx.exe
     let makeappx = find_windows_sdk_tool("makeappx.exe")?;
     let out_dir = root.join("target").join("bundle").join("msix");
     fs::create_dir_all(&out_dir)?;
-    let short_ver = version.trim_end_matches(".0");
+    let short_ver = version.strip_suffix(".0").unwrap_or(version);
     let msix_path = out_dir.join(format!("NtscVM-Cage_{short_ver}_x64.msix"));
 
     println!("Packing MSIX via {}...", makeappx.display());
@@ -1143,19 +1215,26 @@ fn cmd_package_msix(
             args.push("/sha1".into());
             args.push(sha1.to_string());
         } else if self_sign_dev {
+            let escaped_pub = ps_single_quote_escape(publisher);
+            let cer_out = out_dir.join("ntscvm-dev.cer");
+            let escaped_cer = ps_single_quote_escape(&cer_out.to_string_lossy());
+            let ps_script = format!(
+                "$c = Get-ChildItem 'Cert:\\CurrentUser\\My' | Where-Object {{ $_.Subject -eq '{escaped_pub}' -and $_.FriendlyName -eq 'NtscVM-Cage Dev' }} | Select-Object -First 1; \
+                 if (-not $c) {{ $c = New-SelfSignedCertificate -Type Custom -Subject '{escaped_pub}' -KeyUsage DigitalSignature -FriendlyName 'NtscVM-Cage Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={{text}}1.3.6.1.5.5.7.3.3','2.5.29.19={{text}}') }}; \
+                 Export-Certificate -Cert $c -FilePath '{escaped_cer}' -Force | Out-Null; \
+                 $c.Thumbprint"
+            );
             let ps_out = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!(
-                        "$c = New-SelfSignedCertificate -Type Custom -Subject '{publisher}' -KeyUsage DigitalSignature -FriendlyName 'NtscVM-Cage Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={{text}}1.3.6.1.5.5.7.3.3','2.5.29.19={{text}}'); $c.Thumbprint"
-                    ),
-                ])
+                .args(["-NoProfile", "-Command", &ps_script])
                 .output()?;
             if !ps_out.status.success() {
-                bail!("New-SelfSignedCertificate failed");
+                bail!(
+                    "Self-signed dev certificate creation/export failed: {}",
+                    String::from_utf8_lossy(&ps_out.stderr)
+                );
             }
             let thumbprint = String::from_utf8_lossy(&ps_out.stdout).trim().to_string();
+            println!("Exported dev cert: {}", cer_out.display());
             args.push("/sha1".into());
             args.push(thumbprint);
         }
@@ -1175,6 +1254,7 @@ fn cmd_package_msix(
 }
 
 fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
+    let deps = load_dependencies(root)?;
     let staging = root.join("target").join("portable-staging");
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
@@ -1210,6 +1290,8 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
     if !qemu_src.is_dir() {
         bail!("QEMU runtime not found at {}", qemu_src.display());
     }
+    verify_runtime_dir(&qemu_src, &deps.qemu_runtime)
+        .context("runtime/qemu SHA-256 verification failed before portable packaging")?;
     copy_dir_recursive(&qemu_src, &staging.join("runtime").join("qemu"))?;
 
     for file in ["images-manifest.json", "dependencies.json", "README.md", "LICENSE"] {
@@ -1223,30 +1305,35 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
     let launcher = "@echo off\r\nsetlocal\r\nset \"NTSCVM_DATA_DIR=%~dp0data\"\r\nif not exist \"%NTSCVM_DATA_DIR%\" mkdir \"%NTSCVM_DATA_DIR%\"\r\nstart \"\" \"%~dp0NtscVM-Cage.exe\" %*\r\n";
     fs::write(staging.join("Launch-Portable-LocalData.cmd"), launcher)?;
 
-    let out_dir = root.join("target").join("bundle").join("portable");
-    fs::create_dir_all(&out_dir)?;
-    let zip_path = out_dir.join(format!("NtscVM-Cage_v{version}_x64-portable.zip"));
-    if zip_path.exists() {
-        fs::remove_file(&zip_path)?;
-    }
-
-    let status = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Compress-Archive -Path '{}\\*' -DestinationPath '{}' -CompressionLevel Optimal -Force",
-                staging.display(),
-                zip_path.display()
-            ),
-        ])
-        .status()
-        .context("failed to create portable zip via Compress-Archive")?;
-    if !status.success() {
-        bail!("Compress-Archive failed with status {status}");
-    }
+    let zip_path = root
+        .join("target")
+        .join("bundle")
+        .join("portable")
+        .join(format!("NtscVM-Cage_v{version}_x64-portable.zip"));
+    zip_dir_recursive(&staging, &zip_path)?;
 
     let size = fs::metadata(&zip_path)?.len();
     println!("Portable zip packaged: {} ({} bytes)", zip_path.display(), size);
+    Ok(())
+}
+
+fn cmd_package_qemu_runtime(root: &Path) -> Result<()> {
+    let deps = load_dependencies(root)?;
+    let qemu_src = root.join("runtime").join("qemu");
+    verify_runtime_dir(&qemu_src, &deps.qemu_runtime)
+        .context("runtime/qemu SHA-256 verification failed")?;
+
+    let zip_path = root
+        .join("target")
+        .join("bundle")
+        .join(format!("qemu-windows-amd64-{}.zip", deps.qemu_runtime.version));
+    zip_dir_recursive(&qemu_src, &zip_path)?;
+    let (sha256, size) = sha256_file(&zip_path)?;
+    println!(
+        "QEMU runtime zip packaged: {} ({} bytes, sha256: {})",
+        zip_path.display(),
+        size,
+        sha256
+    );
     Ok(())
 }

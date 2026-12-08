@@ -143,7 +143,11 @@ impl QmpConnection {
         let bytes_read = timeout(op_timeout, self.reader.read_line(&mut line))
             .await
             .map_err(|_| {
-                CoreError::QmpError(format!("timed out after {op_timeout:?} waiting for QMP response"))
+                // Close session on timeout so buffered partial TCP bytes cannot desync subsequent frames.
+                self.state = QmpSessionState::Closed;
+                CoreError::QmpError(format!(
+                    "timed out after {op_timeout:?} waiting for QMP response"
+                ))
             })?
             .map_err(|e| {
                 self.state = QmpSessionState::Closed;
@@ -158,6 +162,7 @@ impl QmpConnection {
         }
 
         serde_json::from_str::<Value>(line.trim()).map_err(|e| {
+            self.state = QmpSessionState::Closed;
             CoreError::QmpError(format!("malformed QMP JSON frame `{}`: {e}", line.trim()))
         })
     }
@@ -181,7 +186,10 @@ impl QmpConnection {
             self.writer.flush().await
         })
         .await
-        .map_err(|_| CoreError::QmpError(format!("timed out writing QMP command `{command}`")))?
+        .map_err(|_| {
+            self.state = QmpSessionState::Closed;
+            CoreError::QmpError(format!("timed out writing QMP command `{command}`"))
+        })?
         .map_err(|e| {
             self.state = QmpSessionState::Closed;
             CoreError::QmpError(format!("failed writing QMP command `{command}`: {e}"))
@@ -227,6 +235,7 @@ impl QmpConnection {
                 return Ok(ret.clone());
             }
 
+            self.state = QmpSessionState::Closed;
             return Err(CoreError::QmpError(format!(
                 "unexpected QMP frame while awaiting `{command}` response: {msg}"
             )));
@@ -755,5 +764,52 @@ mod tests {
 
         let suggested = check_or_suggest_port(Protocol::Tcp, "127.0.0.1", port).unwrap();
         assert_ne!(suggested, port);
+    }
+
+    #[tokio::test]
+    async fn qmp_read_timeout_transitions_session_to_closed() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let mut sreader = BufReader::new(sr);
+
+        let _server = tokio::spawn(async move {
+            let greeting = concat!(
+                r#"{"QMP":{"version":{"qemu":{"micro":0,"minor":1,"major":11},"package":"v11.1.0"},"capabilities":[]}}"#,
+                "\r\n"
+            );
+            sw.write_all(greeting.as_bytes()).await.unwrap();
+            sw.flush().await.unwrap();
+
+            let mut line = String::new();
+            // Receive qmp_capabilities
+            sreader.read_line(&mut line).await.unwrap();
+            sw.write_all(b"{\"return\": {}}\r\n").await.unwrap();
+            sw.flush().await.unwrap();
+
+            // Receive query-status, then write a partial frame without newline and stall!
+            line.clear();
+            sreader.read_line(&mut line).await.unwrap();
+            sw.write_all(b"{\"return\":").await.unwrap();
+            sw.flush().await.unwrap();
+            sleep(Duration::from_secs(5)).await;
+        });
+
+        let (cr, cw) = tokio::io::split(client_io);
+        let addr: SocketAddr = "127.0.0.1:44444".parse().unwrap();
+        let client = QmpClient::connect_stream(cr, cw, addr, Duration::from_millis(80))
+            .await
+            .expect("initial handshake");
+        assert_eq!(client.state().await, QmpSessionState::Ready);
+
+        let err = client
+            .query_status()
+            .await
+            .expect_err("stalled partial frame must time out");
+        assert!(matches!(err, CoreError::QmpError(_)));
+        assert_eq!(
+            client.state().await,
+            QmpSessionState::Closed,
+            "timed-out session must mark itself Closed to prevent framing desync"
+        );
     }
 }

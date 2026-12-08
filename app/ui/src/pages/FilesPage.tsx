@@ -19,14 +19,18 @@ export const FilesPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadDir = async (dir: string) => {
     setLoading(true);
+    setError(null);
     try {
       const list = await ipc.listFiles(dir);
       setEntries(list);
       setCurrentDir(dir);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -44,23 +48,33 @@ export const FilesPage: React.FC = () => {
 
   const uploadBrowserFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    for (const file of Array.from(fileList)) {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = '';
-      for (let i = 0; i < bytes.length; i++) {
-        binary += String.fromCharCode(bytes[i]);
+    setError(null);
+    try {
+      for (const file of Array.from(fileList)) {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        const b64 = btoa(binary);
+        await ipc.uploadFile(currentDir, file.name, b64);
       }
-      const b64 = btoa(binary);
-      await ipc.uploadFile(currentDir, file.name, b64);
+      setToast(t('files.uploadSuccess'));
+      await loadDir(currentDir);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-    setToast(t('files.uploadSuccess'));
-    await loadDir(currentDir);
   };
 
   const handleDownload = async (entry: FileEntry) => {
-    const res = await ipc.downloadFile(entry.path);
-    setToast(`${t('files.downloadSuccess')}: ${res.host_path}`);
+    setError(null);
+    try {
+      const res = await ipc.downloadFile(entry.path);
+      setToast(`${t('files.downloadSuccess')}: ${res.host_path}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -104,7 +118,10 @@ export const FilesPage: React.FC = () => {
             type="file"
             multiple
             className="hidden"
-            onChange={(e) => uploadBrowserFiles(e.target.files)}
+            onChange={(e) => {
+              uploadBrowserFiles(e.target.files);
+              e.target.value = '';
+            }}
           />
         </div>
       </div>
@@ -121,6 +138,12 @@ export const FilesPage: React.FC = () => {
           /home/ntsc/captures
         </button>
       </div>
+
+      {error && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3.5 py-2 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
 
       {toast && (
         <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3.5 py-2 text-xs text-emerald-200">

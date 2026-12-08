@@ -305,9 +305,14 @@ pub struct PortForwardRule {
 }
 
 impl PortForwardRule {
-    /// Returns `true` when rule exposes guest traffic to LAN interfaces (`0.0.0.0`).
+    /// Returns `true` when rule binds to any non-loopback address (`0.0.0.0`, `::`, LAN IP)
+    /// or when `bind_addr` is empty/unparseable (which QEMU SLIRP treats as `INADDR_ANY`).
     pub fn is_lan_exposed(&self) -> bool {
-        self.bind_addr.trim() == "0.0.0.0"
+        use std::str::FromStr;
+        match std::net::IpAddr::from_str(self.bind_addr.trim()) {
+            Ok(ip) => !ip.is_loopback(),
+            Err(_) => true,
+        }
     }
 
     /// Format HMP `hostfwd_add` command (`hostfwd_add net0 tcp:127.0.0.1:8080-:80`).
@@ -1113,5 +1118,30 @@ mod tests {
         assert!(snap.desktop_running);
         assert!(snap.capture_active);
         assert_eq!(snap.listening_ports.len(), 1);
+    }
+
+    #[test]
+    fn is_lan_exposed_checks_ip_loopback_strictly() {
+        let make = |addr: &str| PortForwardRule {
+            id: "pf-test".to_string(),
+            name: "Test".to_string(),
+            protocol: Protocol::Tcp,
+            bind_addr: addr.to_string(),
+            host_port: 8080,
+            guest_port: 80,
+            auto_detected: false,
+            enabled: true,
+        };
+
+        assert!(!make("127.0.0.1").is_lan_exposed());
+        assert!(!make(" 127.0.0.53 ").is_lan_exposed());
+        assert!(!make("::1").is_lan_exposed());
+
+        assert!(make("0.0.0.0").is_lan_exposed());
+        assert!(make("::").is_lan_exposed());
+        assert!(make("192.168.1.50").is_lan_exposed());
+        assert!(make("").is_lan_exposed());
+        assert!(make("   ").is_lan_exposed());
+        assert!(make("127.0.0.1,guestfwd=tcp:10.0.2.100:80").is_lan_exposed());
     }
 }

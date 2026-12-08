@@ -21,6 +21,19 @@ class CpuSample:
     total: int
 
 
+def detect_primary_interface(sys_net_root: Path = Path("/sys/class/net")) -> str:
+    """Return 'eth0' if present, else the first non-loopback NIC, else 'eth0'."""
+    if (sys_net_root / "eth0").is_dir():
+        return "eth0"
+    if sys_net_root.is_dir():
+        candidates = sorted(
+            p.name for p in sys_net_root.iterdir() if p.is_dir() and p.name != "lo"
+        )
+        if candidates:
+            return candidates[0]
+    return "eth0"
+
+
 class MetricsCollector:
     """Collects CPU, RAM, disk, network counters, and listening sockets."""
 
@@ -93,13 +106,14 @@ class MetricsCollector:
             "home_used_bytes": home_usage.used,
         }
 
-    def read_net_counters(self, interface: str = "eth0") -> dict[str, Any]:
-        stats_dir = self.sys_net_root / interface / "statistics"
+    def read_net_counters(self, interface: str | None = None) -> dict[str, Any]:
+        iface = interface or detect_primary_interface(self.sys_net_root)
+        stats_dir = self.sys_net_root / iface / "statistics"
         rx_path = stats_dir / "rx_bytes"
         tx_path = stats_dir / "tx_bytes"
         rx_bytes = int(rx_path.read_text().strip()) if rx_path.is_file() else 0
         tx_bytes = int(tx_path.read_text().strip()) if tx_path.is_file() else 0
-        return {"interface": interface, "rx_bytes": rx_bytes, "tx_bytes": tx_bytes}
+        return {"interface": iface, "rx_bytes": rx_bytes, "tx_bytes": tx_bytes}
 
     def discover_listening_ports(
         self,

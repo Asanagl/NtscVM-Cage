@@ -93,3 +93,12 @@ async def test_healthz_metrics_and_listening_ports(tmp_path: Path) -> None:
         assert ("udp", "0.0.0.0", 5353) in ports
         # Internal ports 7700 & 5901 must be excluded
         assert all(p["port"] not in (7700, 5901) for p in body["listening_ports"])
+
+
+def test_detect_primary_interface_fallback(tmp_path: Path) -> None:
+    from ntscvm_agent.metrics import detect_primary_interface
+
+    sys_net = tmp_path / "sys_net"
+    (sys_net / "lo" / "statistics").mkdir(parents=True)
+    (sys_net / "enp0s2" / "statistics").mkdir(parents=True)
+    assert detect_primary_interface(sys_net) == "enp0s2"

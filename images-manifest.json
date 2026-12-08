@@ -13,9 +13,9 @@
       "format": "qcow2",
       "compression": "zlib",
       "virtualSizeBytes": 34359738368,
-      "sizeBytes": 592314368,
+      "sizeBytes": 589168640,
       "algorithm": "SHA256",
-      "sha256": "e4ad58ad54179bd86d5264da389abb2652516af551e36aa98a5b4cb4745133a9",
+      "sha256": "a2f1db7ce2e38e127eb5670995fd81ec5d30d4c3abc7bdc06a3d4490d0a2e599",
       "status": "ready",
       "mirrors": [
         {
@@ -29,12 +29,6 @@
           "priority": 2,
           "region": "cn",
           "url": "https://gh-proxy.com/https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/debian13-base-0.1.0.qcow2"
-        },
-        {
-          "name": "mirror-ustc-edu",
-          "priority": 3,
-          "region": "cn",
-          "url": "https://mirrors.ustc.edu.cn/ntscvm-cage/images/v0.1.0/debian13-base-0.1.0.qcow2"
         }
       ]
     },
@@ -48,9 +42,9 @@
       "format": "qcow2",
       "compression": "zlib",
       "virtualSizeBytes": 34359738368,
-      "sizeBytes": 1026555904,
+      "sizeBytes": 1023803392,
       "algorithm": "SHA256",
-      "sha256": "49a8ddd418afe43845cc909377e099f354bce851c70c9ad1cf02afb5034e9cd4",
+      "sha256": "a3f5623ee0e1d2390c3c3e87d7c7e1490ec8d996c39d5657682a8ee7a6570e3b",
       "status": "ready",
       "mirrors": [
         {
@@ -64,12 +58,6 @@
           "priority": 2,
           "region": "cn",
           "url": "https://gh-proxy.com/https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/debian13-desktop-0.1.0.qcow2"
-        },
-        {
-          "name": "mirror-ustc-edu",
-          "priority": 3,
-          "region": "cn",
-          "url": "https://mirrors.ustc.edu.cn/ntscvm-cage/images/v0.1.0/debian13-desktop-0.1.0.qcow2"
         }
       ]
     }

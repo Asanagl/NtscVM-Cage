@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use chrono::DateTime;
 use ntscvm_core::downloader::{ImageManifest, find_images_manifest, probe_mirrors};
 use ntscvm_core::{
     AgentTransport, AppSnapshot, AptMirrorRequest, CaptureStartRequest, DesktopMode, DoctorReport,
@@ -11,7 +13,7 @@ use ntscvm_core::{
     RuntimeState, VmConfig, VmLifecycle, VmManager, VmState,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 pub struct AppState {
     pub manager: Arc<VmManager>,
@@ -19,6 +21,12 @@ pub struct AppState {
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+fn format_unix_mtime(mtime: i64) -> String {
+    DateTime::from_timestamp(mtime, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| mtime.to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -37,6 +45,8 @@ pub struct NewPortForwardRule {
     pub auto_detected: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub confirm_lan: bool,
 }
 
 fn default_true() -> bool {
@@ -179,9 +189,9 @@ async fn cmd_import_image(
     file_path: String,
 ) -> Result<Sha256Result, String> {
     let path = PathBuf::from(&file_path);
-    state
+    let (_status, computed_sha256) = state
         .manager
-        .import_image(tier, &path, None)
+        .import_image_verified(tier, &path, None)
         .map_err(err_str)?;
 
     let mut cfg = state.manager.load_config().map_err(err_str)?;
@@ -190,7 +200,7 @@ async fn cmd_import_image(
     state.manager.save_config(&cfg).map_err(err_str)?;
 
     Ok(Sha256Result {
-        sha256: "verified-local-import".to_string(),
+        sha256: computed_sha256,
     })
 }
 
@@ -233,7 +243,7 @@ async fn cmd_upgrade_to_desktop(
     state: State<'_, AppState>,
 ) -> Result<RuntimeState, String> {
     let status = state.manager.image_status().map_err(err_str)?;
-    if !status.desktop_ready {
+    if !status.base_ready || !status.desktop_ready {
         let app_clone = app.clone();
         state
             .manager
@@ -275,10 +285,9 @@ async fn cmd_port_add(
         auto_detected: rule.auto_detected,
         enabled: rule.enabled,
     };
-    // UI has already shown the explicit 0.0.0.0 LAN confirmation dialog before calling cmd_port_add.
     state
         .manager
-        .add_port_forward(created.clone(), true)
+        .add_port_forward(created.clone(), rule.confirm_lan)
         .await
         .map_err(err_str)?;
     Ok(created)
@@ -298,21 +307,28 @@ async fn cmd_port_remove(state: State<'_, AppState>, id: String) -> Result<(), S
 async fn cmd_open_external_ssh(state: State<'_, AppState>) -> Result<String, String> {
     let paths = state.manager.effective_paths().map_err(err_str)?;
     let ssh_cfg = paths.ssh_config_file();
+    if !ssh_cfg.is_file() {
+        return Err(
+            "SSH config has not been generated yet. Start the VM once before launching SSH."
+                .to_string(),
+        );
+    }
     let cfg_str = ssh_cfg.to_string_lossy().into_owned();
 
-    let wt_result = Command::new("wt.exe")
+    if Command::new("wt.exe")
         .args(["ssh", "-F", &cfg_str, "ntscvm"])
-        .spawn();
-
-    if wt_result.is_ok() {
+        .spawn()
+        .is_ok()
+    {
         return Ok(format!("wt.exe ssh -F \"{cfg_str}\" ntscvm"));
     }
 
-    Command::new("cmd")
-        .args(["/C", "start", "ssh", "-F", &cfg_str, "ntscvm"])
+    // Spawn conhost.exe directly with argv (no cmd.exe shell parsing or metacharacter injection).
+    Command::new("conhost.exe")
+        .args(["ssh.exe", "-F", &cfg_str, "ntscvm"])
         .spawn()
         .map_err(|e| format!("failed to launch external SSH terminal: {e}"))?;
-    Ok(format!("ssh -F \"{cfg_str}\" ntscvm"))
+    Ok(format!("conhost.exe ssh.exe -F \"{cfg_str}\" ntscvm"))
 }
 
 #[tauri::command]
@@ -419,7 +435,7 @@ async fn cmd_files_list(
             path: to_guest_abs_path(&e.path),
             is_dir: e.is_dir,
             size: e.size,
-            modified: e.mtime.to_string(),
+            modified: format_unix_mtime(e.mtime),
         })
         .collect())
 }
@@ -445,12 +461,16 @@ async fn cmd_files_upload(
         .upload_file(&rel_target, bytes)
         .await
         .map_err(err_str)?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     Ok(UiFileEntry {
         name: file_name,
         path: to_guest_abs_path(&uploaded.path),
         is_dir: false,
         size: uploaded.size,
-        modified: "just now".to_string(),
+        modified: format_unix_mtime(now_secs),
     })
 }
 
@@ -573,8 +593,11 @@ pub fn run() {
     let manager = Arc::new(
         VmManager::discover().expect("failed to initialize NtscVM-Cage VmManager"),
     );
+    manager
+        .acquire_instance_lock()
+        .expect("another NtscVM-Cage instance is already running for this data directory");
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState { manager })
         .invoke_handler(tauri::generate_handler![
             cmd_doctor,
@@ -606,6 +629,23 @@ pub fn run() {
             cmd_network_proxy,
             cmd_export_diagnostics,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running NtscVM-Cage Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building NtscVM-Cage Tauri application");
+
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+    app.run(move |app_handle, event| {
+        if let RunEvent::ExitRequested { .. } = event {
+            if !shutdown_done.swap(true, Ordering::SeqCst) {
+                let state = app_handle.state::<AppState>();
+                let mgr = Arc::clone(&state.manager);
+                let _ = tauri::async_runtime::block_on(async move {
+                    if let Ok(rt) = mgr.status().await {
+                        if rt.state.is_active() {
+                            let _ = mgr.stop().await;
+                        }
+                    }
+                });
+            }
+        }
+    });
 }

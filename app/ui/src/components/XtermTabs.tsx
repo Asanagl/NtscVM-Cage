@@ -147,6 +147,10 @@ export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
       };
 
       return () => {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
         ws.close();
       };
     }, [wsUrl, reconnectTick]);

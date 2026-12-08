@@ -14,7 +14,7 @@ users:
     lock_passwd: false
     plain_text_passwd: ntscvm
 
-ssh_pwauth: true
+ssh_pwauth: false
 
 write_files:
   - path: /etc/skel/Desktop/wireshark.desktop
@@ -55,6 +55,22 @@ write_files:
       Icon=utilities-terminal
       Terminal=false
       Categories=System;TerminalEmulator;
+
+  - path: /etc/skel/.vnc/xstartup
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      unset SESSION_MANAGER
+      unset DBUS_SESSION_BUS_ADDRESS
+      exec startxfce4
+
+  - path: /etc/skel/.xsession
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      unset SESSION_MANAGER
+      unset DBUS_SESSION_BUS_ADDRESS
+      exec startxfce4
 
   - path: /etc/sysctl.d/99-ntscvm-net.conf
     permissions: '0644'

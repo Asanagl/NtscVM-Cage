@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -29,6 +28,7 @@ impl AgentClient {
         headers.insert(AUTHORIZATION, auth_val);
 
         let http = reqwest::Client::builder()
+            .no_proxy()
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(60))
@@ -206,25 +206,25 @@ impl AgentTransport for AgentClient {
     }
 
     async fn upload_file(&self, remote_path: &str, data: Vec<u8>) -> CoreResult<FileUploadResponse> {
-        let p = Path::new(remote_path);
-        let filename = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| CoreError::ConfigError(format!("invalid remote_path: {remote_path}")))?;
-        let dir = p
-            .parent()
-            .and_then(|d| d.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/home/ntsc");
+        let normalized = remote_path.replace('\\', "/");
+        let trimmed = normalized.trim();
+        let rel_path = trimmed
+            .strip_prefix("/home/ntsc/")
+            .or_else(|| trimmed.strip_prefix("/home/ntsc"))
+            .unwrap_or(trimmed)
+            .trim_start_matches('/');
+        if rel_path.is_empty() {
+            return Err(CoreError::ConfigError(format!(
+                "invalid remote_path: {remote_path}"
+            )));
+        }
 
         let mut url =
             Url::parse(&self.endpoint("/v1/files/upload")).map_err(|e| CoreError::AgentError {
                 status: None,
                 message: e.to_string(),
             })?;
-        url.query_pairs_mut()
-            .append_pair("dir", dir)
-            .append_pair("filename", filename);
+        url.query_pairs_mut().append_pair("path", rel_path);
 
         let resp = self
             .http
@@ -323,7 +323,7 @@ mod tests {
         let expected_token = "secret-bearer-token-1234";
 
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap();
@@ -333,6 +333,8 @@ mod tests {
 
                 let body = if req.starts_with("GET /v1/healthz") {
                     r#"{"ready":true,"uptime_sec":42,"cpu_percent":5.0,"memory":{"total_bytes":1610612736,"used_bytes":268435456,"percent":16.6},"disk":{"root_total_bytes":34359738368,"root_used_bytes":1073741824,"home_total_bytes":34359738368,"home_used_bytes":0},"network":{"interface":"eth0","rx_bytes":100,"tx_bytes":50},"desktop":{"mode":"none","status":"stopped","vnc_port":5901,"novnc_port":6080,"rdp_port":3389},"capture":{"active":false},"listening_ports":[]}"#
+                } else if req.starts_with("POST /v1/files/upload?path=captures%2Ftest.pcapng") {
+                    r#"{"path":"captures/test.pcapng","size":5}"#
                 } else {
                     r#"{"exit_code":0,"stdout":"hello\n","stderr":"","timed_out":false}"#
                 };
@@ -365,6 +367,13 @@ mod tests {
             .unwrap();
         assert_eq!(ex.exit_code, 0);
         assert_eq!(ex.stdout, "hello\n");
+
+        let up = client
+            .upload_file("/home/ntsc/captures/test.pcapng", b"hello".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(up.path, "captures/test.pcapng");
+        assert_eq!(up.size, 5);
 
         server.await.unwrap();
     }

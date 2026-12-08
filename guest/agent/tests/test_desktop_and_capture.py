@@ -71,6 +71,25 @@ async def test_desktop_start_stop_and_mutex_switch(tmp_path: Path) -> None:
         assert d3["status"] == "stopped"
 
 
+async def test_desktop_start_failure_returns_500_and_stays_stopped(tmp_path: Path) -> None:
+    async def fail_probe(_port: int) -> bool:
+        return False
+
+    cfg = RuntimeConfig(agent_token="tok", home_root=tmp_path)
+    desktop = DesktopManager(port_probe=fail_probe)
+    app = create_app(cfg, desktop_manager=desktop)
+
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.post(
+            "/v1/desktop/start",
+            headers={"Authorization": "Bearer tok"},
+            json={"mode": "vnc"},
+        )
+        assert resp.status == 500
+        assert desktop.state.status == "stopped"
+        assert desktop.state.mode == "none"
+
+
 async def test_capture_start_conflict_and_stop(tmp_path: Path) -> None:
     recorded_cmds: list[list[str]] = []
 
@@ -95,7 +114,33 @@ async def test_capture_start_conflict_and_stop(tmp_path: Path) -> None:
         d_start = await r_start.json()
         assert d_start["status"] == "started"
         assert d_start["rel_path"] == "captures/lab-01.pcapng"
-        assert recorded_cmds[0][:5] == ["tcpdump", "-i", "eth0", "-U", "-w"]
+        assert recorded_cmds[0][:7] == ["tcpdump", "-i", "eth0", "-U", "-Z", "ntsc", "-w"]
+        assert "--" in recorded_cmds[0]
+
+        # Flag injection in bpf_filter or interface must return 400
+        r_inj1 = await client.post(
+            "/v1/capture/start",
+            headers=headers,
+            json={"interface": "-z", "bpf_filter": "tcp"},
+        )
+        assert r_inj1.status in (400, 409)
+        r_stop_tmp = await client.post("/v1/capture/stop", headers=headers)
+        assert r_stop_tmp.status == 200
+
+        r_inj2 = await client.post(
+            "/v1/capture/start",
+            headers=headers,
+            json={"interface": "eth0", "bpf_filter": "-z /tmp/pwn"},
+        )
+        assert r_inj2.status == 400
+
+        # Re-start and test conflict + stop
+        r_start2 = await client.post(
+            "/v1/capture/start",
+            headers=headers,
+            json={"name": "lab 01!", "interface": "eth0", "bpf_filter": "tcp port 80"},
+        )
+        assert r_start2.status == 200
 
         # Second start while active must return 409
         r_conflict = await client.post("/v1/capture/start", headers=headers, json={})

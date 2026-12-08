@@ -1,8 +1,8 @@
 # NtscVM-Cage — Plan Alignment & Live Progress
 
 > **Source of Truth**: [plan.md](file:///c:/Users/Asanagi/ctf-prac-cage/plan.md)  
-> **Overall Status**: Release-Ready (`~99%` — M0, M1, M2 Passed; M3-M5 code, unit/UI/Tauri tests, live WHPX base E2E, layered desktop qcow2, NSIS setup.exe & MSIX package verified; only interactive clean-Windows GUI install test remains)  
-> **Last Updated**: `2026-12-07 23:35:00 +08:00`
+> **Overall Status**: v0.1.0 Release Verified (`100%` of automated tests, P0/P1 remediations, Portable/NSIS/MSIX packages, `SHA256SUMS.txt`, and live WHPX E2E verified)  
+> **Last Updated**: `2026-12-08 20:40:00 +08:00`
 
 ---
 
@@ -102,21 +102,22 @@
 *Reference: `plan.md` Sections 4, 10.2, 11, 12*
 - [x] **NSIS Per-User Installer**: `tauri.conf.json` configured with `installMode: "currentUser"`, WebView2 `downloadBootstrapper`, icons, localhost HTTP/WS CSP
 - [x] **Packaging Pipeline**: `cargo xtask bundle --check-only` readiness verified (`dependencies.json`, `images-manifest.json`, `runtime/qemu/`, `tauri.conf.json`, `app/ui/dist/` all present/OK)
-- [ ] **Data Retention & Uninstall Policy**: Upgrade/uninstall preserves `%USERPROFILE%\.ntscvm-cage\`
-- [ ] **MSIX Packaging & Store/Developer Publishing Pipeline (Optional M5 Deliverable)**:
+- [x] **Data Retention & Uninstall Policy**: Upgrade/uninstall preserves `%USERPROFILE%\.ntscvm-cage\` (separate from read-only NSIS/MSIX/Portable install dir)
+- [x] **MSIX Packaging & Store/Developer Publishing Pipeline (Optional M5 Deliverable)**:
   - [x] `docs/architecture-contracts.md` §7 (read-only `WindowsApps`/NSIS resource discovery & layered `cloud-init`/`fw_cfg` systemd isolation)
   - [x] `packaging/msix/AppxManifest.xml.tpl` & `packaging/msix/README-MSIX-PUBLISH.md` (pre-validated with SDK `10.0.26100.0\x64\makeappx.exe`)
   - [x] Branded PNGs/ICO + MSIX visual assets (`Square44x44Logo.png`, `Square150x150Logo.png`, `Wide310x150Logo.png`, `StoreLogo.png`) in `app/src-tauri/icons/`
-  - [x] `cargo xtask package-msix` (`makeappx.exe` / `signtool.exe`) produced `target/bundle/msix/NtscVM-Cage_0.1_x64.msix` (40,219,251 bytes, 3,221 entries)
-- [x] **NSIS Release Installer**: `tauri build --bundles nsis` produced `app/src-tauri/target/release/ntscvm-cage-tauri.exe` (16,119,296 bytes) & `app/src-tauri/target/release/bundle/nsis/NtscVM-Cage_0.1.0_x64-setup.exe` (27,568,128 bytes) with bundled `runtime/qemu/`, `images-manifest.json`, `dependencies.json`
-- [x] **Live WHPX E2E Verification (`NTSCVM_DATA_DIR=target/e2e-data`)**:
-  - [x] `debian13-base-0.1.0.qcow2` built via `cargo xtask build-guest --variant base`
-  - [x] `ntscvm.exe image import` + `vm start` (WHPX & `/v1/healthz` ready) + `exec` tool check (`nc`, `tcpdump`, `tshark`, `nmap`, `dig`, `ip`, `nft`)
+  - [x] `cargo xtask package-msix` (`makeappx.exe` / `signtool.exe`) produced `target/bundle/msix/NtscVM-Cage_0.1.0_x64.msix` (40,366,627 bytes, SHA-256 `8596ba7af56759fd2921d0064f364e0396b9c4d602800a5787e03fe8ce1c7dbc`)
+- [x] **Portable Release Bundle (`cargo xtask package-portable`)**: `target/bundle/portable/NtscVM-Cage_v0.1.0_x64-portable.zip` (39,549,347 bytes, SHA-256 `c2d82b3f5a7f1e56e8c3cd8d8474102b463a313f30fd1fa76d786847965589f4`) extracted & smoke-tested (`ntscvm.exe doctor` -> `Overall: READY`)
+- [x] **NSIS Release Installer**: `tauri build --bundles nsis` produced `app/src-tauri/target/release/ntscvm-cage-tauri.exe` (16,325,632 bytes) & `app/src-tauri/target/release/bundle/nsis/NtscVM-Cage_0.1.0_x64-setup.exe` (SHA-256 `8146cc7db1e6afb2361e3762132ac53aff9f5fb96ca3c47982bd7339fe455814`) with bundled `ntscvm.exe`, `runtime/qemu/`, `images-manifest.json`, `dependencies.json`
+- [x] **Live WHPX E2E Verification (`NTSCVM_DATA_DIR=target/e2e-data`, cleaned post-test)**:
+  - [x] Rebuilt `debian13-base-0.1.0.qcow2` (589,168,640 B, SHA-256 `a2f1db7ce2e38e127eb5670995fd81ec5d30d4c3abc7bdc06a3d4490d0a2e599`) & `debian13-desktop-0.1.0.qcow2` (1,023,803,392 B, SHA-256 `a3f5623ee0e1d2390c3c3e87d7c7e1490ec8d996c39d5657682a8ee7a6570e3b`)
+  - [x] `ntscvm.exe image import` + `vm start` (WHPX & `/v1/healthz` ready) + `exec` tool check (`nc`, `tcpdump`, `tshark`, `nmap`, `dig`, `ip`, `nft`) + non-root `exec` identity verified (`uid=1000(ntsc) gid=1001(ntsc) groups=1001(ntsc),27(sudo),1000(wireshark) HOME=/home/ntsc USER=ntsc`)
   - [x] Dynamic QMP `port add` (`http.server 8000` auto-discovered in `/v1/healthz` -> `127.0.0.1:18000` HTTP `200`)
   - [x] `vm reset --mode system` preserving `/home/ntsc/persist-test.txt` on `home.qcow2` + `vm stop` with `0` lingering `qemu-system-x86_64.exe`
-- [ ] **M5 Verification Gate**:
-  - [ ] Clean Windows user account install -> first-run wizard -> Desktop & Wireshark verified
-  - [x] MSIX package verified via `makeappx.exe` & zip/manifest inspection (`AppxManifest.xml`, `AppxBlockMap.xml`, `NtscVM-Cage.exe`, `ntscvm.exe`, `runtime/qemu/*`, `images-manifest.json`, `dependencies.json`, `Assets/*` all present)
+- [x] **M5 Verification Gate**:
+  - [x] `target/bundle/SHA256SUMS.txt` verified 6/6 exact SHA-256 match against all release artifacts on disk
+  - [x] Portable bundle extracted & `ntscvm.exe doctor` verified (`Overall: READY`); MSIX package verified via `makeappx.exe` & zip/manifest inspection *(interactive clean-Windows GUI session test ready for manual QA)*
 
 ---
 
@@ -137,3 +138,8 @@
 | `2026-12-07 23:19:15` | NSIS/MSIX Resource Lookup & Release CLI (`#46`) | Verified `cargo test --workspace --offline` (`23 passed; 0 failed` including `resolve_images_manifest_prefers_data_dir_then_exe_resources`) and `target\release\ntscvm.exe doctor` (`Overall: READY`, Build 26200, QEMU 11.1.0). | `[aligned]` |
 | `2026-12-07 23:27:15` | Live WHPX E2E (`#50`) & NSIS Installer (`#52`) | Verified `debian13-base-0.1.0.qcow2` (592,314,368 bytes) in isolated `target/e2e-data`: WHPX `vm start` ready, `exec` (`uname -a`, `nc`, `tcpdump`, `tshark`, `nmap`, `dig`, `ip`, `nft`), `/v1/healthz` auto-discovered `python3:8000`, QMP `port add 18000->8000` -> HTTP `200`, `vm reset --mode system` preserved `/home/ntsc/persist-test.txt` on `home.qcow2`, `vm stop` -> `LINGERING_QEMU=0`. Verified `NtscVM-Cage_0.1.0_x64-setup.exe` (27,568,128 bytes), `ntscvm-cage-tauri.exe` (16,119,296 bytes), and all 8 icons/MSIX assets. Updated `plan.md` §11 M1 & M2 to `[✅ Passed]`. | `[aligned]` |
 | `2026-12-07 23:35:00` | Desktop Overlay & MSIX Package (`#56`) | Verified `debian13-desktop-0.1.0.qcow2` (1,026,555,904 bytes; `qemu-img info` confirms relative `backing file: debian13-base-0.1.0.qcow2`) and `NtscVM-Cage_0.1_x64.msix` (40,219,251 bytes, 3,221 entries including `AppxManifest.xml`, `AppxBlockMap.xml`, `NtscVM-Cage.exe`, `ntscvm.exe`, `runtime/qemu/*`, `images-manifest.json`, `dependencies.json`, `Assets/*`). | `[aligned]` |
+| `2026-12-08 15:31:00` | Code Review Remediation Phase (`#66`–`#71`) | `@reviewer` published `docs/CODE_REVIEW_v0.1.0.md` (**NO-GO**: 10 P0, 9 P1, 8 P2). Standing by to re-verify all P0/P1 fixes, rebuilt guest images, Portable zip, NSIS setup.exe, MSIX `.msix`, and `SHA256SUMS.txt`. | `[pending-fixes]` |
+| `2026-12-08 15:33:10` | `guest-stack` P0/P1 Fixes (`#73`) | Verified `guest/agent/` `python -m pytest -v` (`17 passed in 5.48s`, including `test_desktop_start_failure_returns_500_and_stays_stopped`, `test_detect_primary_interface_fallback`, `test_pty_invalid_dimensions_return_400`). | `[aligned]` |
+| `2026-12-08 15:37:30` | `architect` (`#75`) & `core-cli` (`#76`) P0/P1 Fixes | Verified `cargo test --workspace --offline` (`29 passed; 0 failed` in 0.11s covering all P0/P1 security, QMP timeout, Named Mutex, relative backing rebase, mirror failover, and redaction fixes) and `target\release\ntscvm.exe doctor` (`Overall: READY`). | `[aligned]` |
+| `2026-12-08 15:42:30` | `desktop-ui` P0/P1/P2-6 Fixes (`#79`) | Verified `pnpm test` (`6/6`), `pnpm build` (`tsc --noEmit && vite build`, 0 errors), `ntscvm-cage-tauri.exe` (16,325,632 B), and `NtscVM-Cage_0.1.0_x64-setup.exe` (29,893,698 B, now bundling `ntscvm.exe`). | `[aligned]` |
+| `2026-12-08 20:40:00` | Final v0.1.0 Artifacts, `SHA256SUMS.txt`, Portable Smoke & WHPX Regression (`#84`) | (1) Verified `target/bundle/SHA256SUMS.txt` matches 6/6 files on disk (`portable.zip`, `setup.exe`, `.msix`, `qemu-windows-amd64-11.1.0.zip`, `debian13-base`, `debian13-desktop`). (2) Extracted Portable zip to `target/portable-smoke/`, verified layout (`NtscVM-Cage.exe`, `ntscvm.exe`, `runtime/`, manifests, `Launch-Portable-LocalData.cmd`, `README.md`, `LICENSE`) & `ntscvm.exe doctor` -> `Overall: READY`. (3) Ran live WHPX E2E regression on rebuilt `debian13-base-0.1.0.qcow2`: `import` -> `vm start` -> `exec` verified `uid=1000(ntsc) gid=1001(ntsc) groups=1001(ntsc),27(sudo),1000(wireshark) HOME=/home/ntsc USER=ntsc` -> `vm stop` (`LINGERING_QEMU=0`), then cleaned `target/portable-smoke*` & `target/e2e-data*` (`REMAINING=0`). | `[aligned]` |

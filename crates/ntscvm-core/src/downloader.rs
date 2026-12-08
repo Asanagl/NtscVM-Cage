@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::OpenOptions;
@@ -163,11 +163,26 @@ pub fn get_image_status(paths: &AppPaths, active_tier: ImageTier) -> ImageStatus
 }
 
 /// Find the installed `.qcow2` file for `tier` inside `<storage_root>/images/`.
+///
+/// Prefers the exact `entry.filename` listed in `images-manifest.json` (avoiding lexicographic
+/// semver misordering like `0.10.0` vs `0.2.0`), falling back to prefix scan when no manifest exists.
 pub fn find_local_tier_image(paths: &AppPaths, tier: ImageTier) -> Option<PathBuf> {
     let images_dir = paths.images_dir();
     if !images_dir.is_dir() {
         return None;
     }
+
+    if let Some(manifest_path) = find_images_manifest_for_paths(paths) {
+        if let Ok(manifest) = ImageManifest::load_from_file(&manifest_path) {
+            if let Some(entry) = manifest.find_tier(tier) {
+                let exact = images_dir.join(&entry.filename);
+                if exact.is_file() {
+                    return Some(exact);
+                }
+            }
+        }
+    }
+
     let prefix = format!("{}-", tier.artifact_id());
     let mut matches: Vec<PathBuf> = fs::read_dir(&images_dir)
         .ok()?
@@ -243,12 +258,24 @@ where
     F: FnMut(DownloadProgress) + Send,
 {
     paths.ensure_dirs()?;
+    if !is_real_sha256(&entry.sha256) {
+        return Err(CoreError::DownloadError(format!(
+            "manifest entry `{}` is missing a valid 64-char SHA-256 digest (got `{}`)",
+            entry.id, entry.sha256
+        )));
+    }
+
     let final_path = paths.images_dir().join(&entry.filename);
     let part_path = paths.downloads_dir().join(format!("{}.part", entry.filename));
 
     // If final image already exists and matches expected SHA-256, short-circuit.
-    if final_path.is_file() && is_real_sha256(&entry.sha256) {
-        if verify_file_sha256(&final_path, &entry.sha256).is_ok() {
+    if final_path.is_file() {
+        let check_path = final_path.clone();
+        let expected = entry.sha256.clone();
+        let verified = tokio::task::spawn_blocking(move || verify_file_sha256(&check_path, &expected))
+            .await
+            .map_err(|e| CoreError::DownloadError(format!("hash task failed: {e}")))?;
+        if verified.is_ok() {
             let size = fs::metadata(&final_path)?.len();
             on_progress(DownloadProgress {
                 tier: entry.variant,
@@ -296,6 +323,7 @@ where
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| CoreError::DownloadError(e.to_string()))?;
 
@@ -323,27 +351,21 @@ where
                     error: None,
                 });
 
-                let actual_sha = compute_file_sha256(&part_path)?;
-                if is_real_sha256(&entry.sha256)
-                    && !actual_sha.eq_ignore_ascii_case(&entry.sha256)
-                {
+                let hash_path = part_path.clone();
+                let actual_sha = tokio::task::spawn_blocking(move || compute_file_sha256(&hash_path))
+                    .await
+                    .map_err(|e| CoreError::DownloadError(format!("hash task failed: {e}")))??;
+
+                if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
                     let _ = fs::remove_file(&part_path);
                     let err = CoreError::HashMismatch {
                         artifact: entry.filename.clone(),
                         expected: entry.sha256.clone(),
                         actual: actual_sha,
                     };
-                    on_progress(DownloadProgress {
-                        tier: entry.variant,
-                        mirror_name: mirror.name.clone(),
-                        downloaded_bytes: 0,
-                        total_bytes: entry.size_bytes,
-                        speed_bps: 0,
-                        phase: DownloadPhase::Error,
-                        sha256: None,
-                        error: Some(err.to_string()),
-                    });
-                    return Err(err);
+                    // Fail over to the next mirror rather than aborting immediately on a corrupt proxy.
+                    last_error = Some(err);
+                    continue;
                 }
 
                 // Atomic move into images/
@@ -352,8 +374,15 @@ where
                 }
                 if fs::rename(&part_path, &final_path).is_err() {
                     // Fallback across volumes
-                    fs::copy(&part_path, &final_path)?;
-                    let _ = fs::remove_file(&part_path);
+                    let src = part_path.clone();
+                    let dst = final_path.clone();
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        fs::copy(&src, &dst)?;
+                        let _ = fs::remove_file(&src);
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| CoreError::DownloadError(format!("copy task failed: {e}")))??;
                 }
 
                 let final_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
@@ -376,9 +405,20 @@ where
         }
     }
 
-    Err(last_error.unwrap_or_else(|| {
+    let final_err = last_error.unwrap_or_else(|| {
         CoreError::DownloadError(format!("all mirrors failed for {}", entry.id))
-    }))
+    });
+    on_progress(DownloadProgress {
+        tier: entry.variant,
+        mirror_name: String::new(),
+        downloaded_bytes: 0,
+        total_bytes: entry.size_bytes,
+        speed_bps: 0,
+        phase: DownloadPhase::Error,
+        sha256: None,
+        error: Some(final_err.to_string()),
+    });
+    Err(final_err)
 }
 
 async fn download_from_single_mirror<F>(
@@ -415,6 +455,21 @@ where
     }
 
     let (mut file, mut downloaded, total_bytes) = if status.as_u16() == 206 && existing_len > 0 {
+        // Verify Content-Range starts at `existing_len` to prevent appending misaligned chunks.
+        let expected_prefix = format!("bytes {existing_len}-");
+        let range_ok = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.trim().starts_with(&expected_prefix));
+        if !range_ok {
+            let _ = fs::remove_file(part_path);
+            return Err(CoreError::DownloadError(format!(
+                "mirror `{}` returned HTTP 206 with mismatched Content-Range (expected prefix `{expected_prefix}`)",
+                mirror.name
+            )));
+        }
+
         let content_len = resp.content_length().unwrap_or(0);
         let total = if content_len > 0 {
             existing_len + content_len
@@ -554,7 +609,7 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> CoreResult<String>
     Ok(actual)
 }
 
-fn is_real_sha256(s: &str) -> bool {
+pub fn is_real_sha256(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -740,6 +795,53 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn corrupt_mirror_fails_over_to_healthy_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+
+        let good_payload = b"valid-qcow2-image-bytes-for-failover-test".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&good_payload));
+        let corrupt_payload = b"<html>proxy interstitial error</html>".to_vec();
+
+        let (corrupt_url, corrupt_srv) = spawn_mock_http_server(corrupt_payload, false).await;
+        let (good_url, good_srv) = spawn_mock_http_server(good_payload.clone(), false).await;
+
+        let entry = ImageManifestEntry {
+            id: "debian13-base".into(),
+            variant: ImageTier::Base,
+            version: "0.1.0".into(),
+            filename: "debian13-base-failover.qcow2".into(),
+            description: "test".into(),
+            backing_file: None,
+            size_bytes: good_payload.len() as u64,
+            sha256: expected_sha,
+            mirrors: vec![
+                MirrorSource {
+                    name: "corrupt-proxy".into(),
+                    region: "cn".into(),
+                    priority: 1,
+                    url: corrupt_url,
+                },
+                MirrorSource {
+                    name: "origin".into(),
+                    region: "global".into(),
+                    priority: 2,
+                    url: good_url,
+                },
+            ],
+        };
+
+        let dst = download_image(&paths, &entry, |_| {})
+            .await
+            .expect("should fail over past corrupt mirror to origin");
+        assert_eq!(fs::read(dst).unwrap(), good_payload);
+
+        corrupt_srv.abort();
+        good_srv.abort();
     }
 
     #[test]

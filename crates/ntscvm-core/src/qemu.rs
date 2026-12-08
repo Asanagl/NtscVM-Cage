@@ -30,6 +30,25 @@ impl QemuLaunchSpec {
     pub const DEFAULT_MAC: &'static str = "52:54:00:12:34:56";
 }
 
+/// Escape commas as `,,` for QEMU key=value CLI options (`-drive`, `-fw_cfg`).
+fn escape_qemu_opt_value(path: &Path) -> String {
+    path.display().to_string().replace(',', ",,")
+}
+
+/// Apply `CREATE_NO_WINDOW` on Windows to prevent console window flashes in GUI builds.
+fn configure_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Build the deterministic QEMU CLI argument vector strictly matching `plan.md` §7.1.
 pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
     let mut args = vec![
@@ -66,12 +85,12 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         "-drive".to_string(),
         format!(
             "if=virtio,file={},format=qcow2,discard=unmap",
-            spec.system_disk.display()
+            escape_qemu_opt_value(&spec.system_disk)
         ),
         "-drive".to_string(),
         format!(
             "if=virtio,file={},format=qcow2,discard=unmap",
-            spec.home_disk.display()
+            escape_qemu_opt_value(&spec.home_disk)
         ),
     ]);
 
@@ -98,7 +117,10 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         "-device".to_string(),
         format!("virtio-net-pci,netdev=net0,mac={mac}"),
         "-fw_cfg".to_string(),
-        format!("name=opt/ntscvm/runtime,file={}", spec.fw_cfg_path.display()),
+        format!(
+            "name=opt/ntscvm/runtime,file={}",
+            escape_qemu_opt_value(&spec.fw_cfg_path)
+        ),
         "-qmp".to_string(),
         format!("tcp:127.0.0.1:{},server=on,wait=off", spec.qmp_port),
         "-serial".to_string(),
@@ -119,6 +141,10 @@ pub fn write_fw_cfg(paths: &AppPaths, payload: &FwCfgPayload) -> CoreResult<Path
 }
 
 /// Create `vm/system.qcow2` as a sparse qcow2 overlay backed by `backing_image` (default 32G).
+///
+/// When `backing_image` lives in the sibling `../images/` directory of `system_disk` (standard
+/// `AppPaths` layout), writes a relative `../images/<filename>` backing reference so migrating
+/// `storage_root` across drives never breaks the qcow2 backing chain.
 pub fn create_system_overlay(
     qemu_img: &Path,
     backing_image: &Path,
@@ -131,19 +157,29 @@ pub fn create_system_overlay(
             backing_image.display()
         )));
     }
-    if let Some(parent) = system_disk.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let system_parent = system_disk.parent().ok_or_else(|| {
+        CoreError::DiskImageError(format!(
+            "invalid system disk path: {}",
+            system_disk.display()
+        ))
+    })?;
+    fs::create_dir_all(system_parent)?;
     if system_disk.exists() {
         fs::remove_file(system_disk)?;
     }
 
-    let output = Command::new(qemu_img)
+    // Prefer relative `../images/<filename>` backing reference when backing_image is in sibling images/.
+    let backing_arg = relative_sibling_images_backing(backing_image, system_parent)
+        .unwrap_or_else(|| backing_image.to_path_buf());
+
+    let mut cmd = Command::new(qemu_img);
+    configure_no_window(&mut cmd);
+    cmd.current_dir(system_parent)
         .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
-        .arg(backing_image)
+        .arg(&backing_arg)
         .arg(system_disk)
-        .arg(format!("{size_gb}G"))
-        .output()?;
+        .arg(format!("{size_gb}G"));
+    let output = cmd.output()?;
 
     if !output.status.success() {
         return Err(CoreError::DiskImageError(format!(
@@ -152,6 +188,49 @@ pub fn create_system_overlay(
         )));
     }
     Ok(())
+}
+
+/// Unsafe-rebase `system.qcow2` to a relative `../images/<backing_filename>` backing reference
+/// (used during storage directory migration to repair any pre-existing absolute backing paths).
+pub fn rebase_system_overlay_relative(
+    qemu_img: &Path,
+    system_disk: &Path,
+    backing_filename: &str,
+) -> CoreResult<()> {
+    if !system_disk.is_file() {
+        return Ok(());
+    }
+    let system_parent = system_disk.parent().ok_or_else(|| {
+        CoreError::DiskImageError(format!(
+            "invalid system disk path: {}",
+            system_disk.display()
+        ))
+    })?;
+    let rel_backing = format!("../images/{backing_filename}");
+    let mut cmd = Command::new(qemu_img);
+    configure_no_window(&mut cmd);
+    cmd.current_dir(system_parent)
+        .args(["rebase", "-u", "-b", &rel_backing, "-F", "qcow2"])
+        .arg(system_disk);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(CoreError::DiskImageError(format!(
+            "qemu-img rebase failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn relative_sibling_images_backing(backing_image: &Path, system_parent: &Path) -> Option<PathBuf> {
+    let storage_root = system_parent.parent()?;
+    let expected_images_dir = fs::canonicalize(storage_root.join("images")).ok()?;
+    let backing_parent = fs::canonicalize(backing_image.parent()?).ok()?;
+    if backing_parent == expected_images_dir {
+        let fname = backing_image.file_name()?.to_str()?;
+        return Some(PathBuf::from(format!("../images/{fname}")));
+    }
+    None
 }
 
 /// Create standalone sparse `vm/home.qcow2` (default 32G) if it does not already exist.
@@ -171,11 +250,12 @@ pub fn create_home_disk(
         fs::remove_file(home_disk)?;
     }
 
-    let output = Command::new(qemu_img)
-        .args(["create", "-f", "qcow2"])
+    let mut cmd = Command::new(qemu_img);
+    configure_no_window(&mut cmd);
+    cmd.args(["create", "-f", "qcow2"])
         .arg(home_disk)
-        .arg(format!("{size_gb}G"))
-        .output()?;
+        .arg(format!("{size_gb}G"));
+    let output = cmd.output()?;
 
     if !output.status.success() {
         return Err(CoreError::DiskImageError(format!(
@@ -191,10 +271,10 @@ pub fn check_disk_image(qemu_img: &Path, disk: &Path) -> CoreResult<String> {
     if !disk.is_file() {
         return Ok(String::new());
     }
-    let output = Command::new(qemu_img)
-        .args(["check", "-r", "leaks"])
-        .arg(disk)
-        .output()?;
+    let mut cmd = Command::new(qemu_img);
+    configure_no_window(&mut cmd);
+    cmd.args(["check", "-r", "leaks"]).arg(disk);
+    let output = cmd.output()?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -328,6 +408,33 @@ mod tests {
         let args = build_qemu_args(&spec);
         assert!(!args.iter().any(|a| a.contains("whpx")));
         assert!(args.iter().any(|a| a == "tcg"));
+    }
+
+    #[test]
+    fn qemu_args_escapes_commas_in_paths() {
+        let spec = QemuLaunchSpec {
+            accel: AccelMode::Tcg,
+            vcpus: 2,
+            memory_mb: 1536,
+            system_disk: PathBuf::from(r"C:\Users\A,B\vm\system.qcow2"),
+            home_disk: PathBuf::from(r"C:\Users\A,B\vm\home.qcow2"),
+            fw_cfg_path: PathBuf::from(r"C:\Users\A,B\vm\fw_cfg.json"),
+            serial_log: PathBuf::from("serial.log"),
+            pid_file: PathBuf::from("qemu.pid"),
+            qmp_port: 50000,
+            agent_port: 50001,
+            initial_forwards: vec![],
+            mac_address: QemuLaunchSpec::DEFAULT_MAC.to_string(),
+        };
+        let args = build_qemu_args(&spec);
+        assert!(
+            args.iter()
+                .any(|a| a == r"if=virtio,file=C:\Users\A,,B\vm\system.qcow2,format=qcow2,discard=unmap")
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == r"name=opt/ntscvm/runtime,file=C:\Users\A,,B\vm\fw_cfg.json")
+        );
     }
 
     #[test]

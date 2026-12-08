@@ -246,7 +246,9 @@ impl QmpConnection {
 /// Parse QEMU's initial QMP greeting JSON frame.
 pub fn parse_qmp_greeting(frame: &Value) -> CoreResult<QmpGreeting> {
     let qmp_obj = frame.get("QMP").ok_or_else(|| {
-        CoreError::QmpError(format!("missing `QMP` root key in greeting banner: {frame}"))
+        CoreError::QmpError(format!(
+            "missing `QMP` root key in greeting banner: {frame}"
+        ))
     })?;
 
     let version_root = qmp_obj.get("version");
@@ -671,7 +673,8 @@ mod tests {
                 drop(listener);
                 let (client_io, server_io) = tokio::io::duplex(8192);
                 let (sr, sw) = tokio::io::split(server_io);
-                let server_task = tokio::spawn(async move { drive_mock_qmp_protocol(sr, sw).await });
+                let server_task =
+                    tokio::spawn(async move { drive_mock_qmp_protocol(sr, sw).await });
                 let (cr, cw) = tokio::io::split(client_io);
                 let client = QmpClient::connect_stream(cr, cw, addr, Duration::from_secs(2))
                     .await

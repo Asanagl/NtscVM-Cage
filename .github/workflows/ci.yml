@@ -53,12 +53,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri
+      - name: Prepare placeholder bundled resource paths for cargo check
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path runtime/qemu, target/release | Out-Null
+          New-Item -ItemType File -Force -Path target/release/ntscvm.exe | Out-Null
       - name: Check Tauri Rust crate
         run: cargo check --manifest-path app/src-tauri/Cargo.toml
 
   guest-agent-tests:
     name: Guest Agent pytest (Windows & Ubuntu)
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}

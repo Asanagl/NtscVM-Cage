@@ -146,8 +146,8 @@ async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, Str
 
 #[tauri::command]
 async fn cmd_probe_mirrors(tier: ImageTier) -> Result<Vec<MirrorProbe>, String> {
-    let manifest_path = find_images_manifest()
-        .ok_or_else(|| "images-manifest.json not found".to_string())?;
+    let manifest_path =
+        find_images_manifest().ok_or_else(|| "images-manifest.json not found".to_string())?;
     let manifest = ImageManifest::load_from_file(&manifest_path).map_err(err_str)?;
     let entry = manifest
         .find_tier(tier)
@@ -355,7 +355,10 @@ async fn cmd_desktop_stop(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 async fn cmd_open_rdp(state: State<'_, AppState>) -> Result<String, String> {
     let client = state.manager.agent_client().map_err(err_str)?;
-    client.desktop_start(DesktopMode::Rdp).await.map_err(err_str)?;
+    client
+        .desktop_start(DesktopMode::Rdp)
+        .await
+        .map_err(err_str)?;
     let rt = state.manager.read_runtime_state().map_err(err_str)?;
     let rdp_port = rt
         .rdp_port
@@ -590,9 +593,8 @@ async fn cmd_export_diagnostics(state: State<'_, AppState>) -> Result<Diagnostic
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let manager = Arc::new(
-        VmManager::discover().expect("failed to initialize NtscVM-Cage VmManager"),
-    );
+    let manager =
+        Arc::new(VmManager::discover().expect("failed to initialize NtscVM-Cage VmManager"));
     manager
         .acquire_instance_lock()
         .expect("another NtscVM-Cage instance is already running for this data directory");

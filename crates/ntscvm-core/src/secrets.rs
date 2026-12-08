@@ -90,10 +90,7 @@ pub fn ensure_ssh_keypair(paths: &AppPaths) -> CoreResult<String> {
 /// Generate `%USERPROFILE%\.ntscvm-cage\ssh\config` pointing to `127.0.0.1:<ssh_port>`.
 pub fn write_ssh_config(paths: &AppPaths, ssh_port: u16) -> CoreResult<()> {
     paths.ensure_dirs()?;
-    let identity_path = paths
-        .ssh_private_key()
-        .to_string_lossy()
-        .replace('\\', "/");
+    let identity_path = paths.ssh_private_key().to_string_lossy().replace('\\', "/");
     let known_hosts = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
     let content = format!(

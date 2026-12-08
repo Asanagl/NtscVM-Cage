@@ -25,8 +25,7 @@ impl AppPaths {
         };
         Ok(Self {
             data_dir,
-            storage_dir: custom_storage_dir
-                .filter(|p| !p.to_string_lossy().trim().is_empty()),
+            storage_dir: custom_storage_dir.filter(|p| !p.to_string_lossy().trim().is_empty()),
         })
     }
 
@@ -34,8 +33,7 @@ impl AppPaths {
     pub fn with_data_dir(data_dir: impl Into<PathBuf>, storage_dir: Option<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
-            storage_dir: storage_dir
-                .filter(|p| !p.to_string_lossy().trim().is_empty()),
+            storage_dir: storage_dir.filter(|p| !p.to_string_lossy().trim().is_empty()),
         }
     }
 
@@ -163,13 +161,13 @@ impl AppPaths {
                 candidates.push(p);
             }
         }
-        if let Ok(exe) = env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                candidates.push(exe_dir.join("runtime").join("qemu"));
-                candidates.push(exe_dir.join("resources").join("runtime").join("qemu"));
-                for ancestor in exe_dir.ancestors().skip(1).take(5) {
-                    candidates.push(ancestor.join("runtime").join("qemu"));
-                }
+        if let Ok(exe) = env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            candidates.push(exe_dir.join("runtime").join("qemu"));
+            candidates.push(exe_dir.join("resources").join("runtime").join("qemu"));
+            for ancestor in exe_dir.ancestors().skip(1).take(5) {
+                candidates.push(ancestor.join("runtime").join("qemu"));
             }
         }
         #[cfg(debug_assertions)]
@@ -203,8 +201,8 @@ impl AppPaths {
         fs::create_dir_all(new_storage_root)?;
 
         let old_canon = fs::canonicalize(&old_root).unwrap_or(old_root.clone());
-        let new_canon = fs::canonicalize(new_storage_root)
-            .unwrap_or_else(|_| new_storage_root.to_path_buf());
+        let new_canon =
+            fs::canonicalize(new_storage_root).unwrap_or_else(|_| new_storage_root.to_path_buf());
         if old_canon == new_canon {
             return Ok(self.clone());
         }

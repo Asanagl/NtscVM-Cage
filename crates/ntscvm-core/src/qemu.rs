@@ -304,12 +304,22 @@ pub fn reset_disks(
     paths.ensure_dirs()?;
     match mode {
         ResetMode::SystemOnly | ResetMode::UpgradeDesktop => {
-            create_system_overlay(qemu_img, backing_image, &paths.system_disk(), system_disk_gb)?;
+            create_system_overlay(
+                qemu_img,
+                backing_image,
+                &paths.system_disk(),
+                system_disk_gb,
+            )?;
             // Ensure home.qcow2 exists if missing, but NEVER overwrite an existing home.qcow2!
             create_home_disk(qemu_img, &paths.home_disk(), home_disk_gb, false)?;
         }
         ResetMode::Factory => {
-            create_system_overlay(qemu_img, backing_image, &paths.system_disk(), system_disk_gb)?;
+            create_system_overlay(
+                qemu_img,
+                backing_image,
+                &paths.system_disk(),
+                system_disk_gb,
+            )?;
             create_home_disk(qemu_img, &paths.home_disk(), home_disk_gb, true)?;
         }
     }
@@ -427,10 +437,9 @@ mod tests {
             mac_address: QemuLaunchSpec::DEFAULT_MAC.to_string(),
         };
         let args = build_qemu_args(&spec);
-        assert!(
-            args.iter()
-                .any(|a| a == r"if=virtio,file=C:\Users\A,,B\vm\system.qcow2,format=qcow2,discard=unmap")
-        );
+        assert!(args.iter().any(
+            |a| a == r"if=virtio,file=C:\Users\A,,B\vm\system.qcow2,format=qcow2,discard=unmap"
+        ));
         assert!(
             args.iter()
                 .any(|a| a == r"name=opt/ntscvm/runtime,file=C:\Users\A,,B\vm\fw_cfg.json")
@@ -451,7 +460,8 @@ mod tests {
             auto_apt_mirror: true,
         };
         let written = write_fw_cfg(&paths, &payload).unwrap();
-        let parsed: FwCfgPayload = serde_json::from_str(&fs::read_to_string(written).unwrap()).unwrap();
+        let parsed: FwCfgPayload =
+            serde_json::from_str(&fs::read_to_string(written).unwrap()).unwrap();
         assert_eq!(parsed, payload);
     }
 }

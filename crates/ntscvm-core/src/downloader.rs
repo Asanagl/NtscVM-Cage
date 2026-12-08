@@ -10,9 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 
-use crate::arch::{
-    CoreError, CoreResult, DownloadPhase, DownloadProgress, ImageTier, MirrorProbe,
-};
+use crate::arch::{CoreError, CoreResult, DownloadPhase, DownloadProgress, ImageTier, MirrorProbe};
 use crate::paths::AppPaths;
 
 /// Top-level schema of `images-manifest.json`.
@@ -92,7 +90,9 @@ impl ImageManifest {
 /// 5. `<cwd>/images-manifest.json`
 /// 6. `<exe_dir>` ancestor directories (dev workspace runs)
 pub fn find_images_manifest() -> Option<PathBuf> {
-    let data_dir = AppPaths::discover(None).ok().map(|p| p.data_dir().to_path_buf());
+    let data_dir = AppPaths::discover(None)
+        .ok()
+        .map(|p| p.data_dir().to_path_buf());
     find_images_manifest_inner(data_dir.as_deref())
 }
 
@@ -102,7 +102,9 @@ pub fn find_images_manifest_for_paths(paths: &AppPaths) -> Option<PathBuf> {
 }
 
 fn find_images_manifest_inner(data_dir: Option<&Path>) -> Option<PathBuf> {
-    let env_path = std::env::var("NTSCVM_IMAGES_MANIFEST").ok().map(PathBuf::from);
+    let env_path = std::env::var("NTSCVM_IMAGES_MANIFEST")
+        .ok()
+        .map(PathBuf::from);
     let exe_path = std::env::current_exe().ok();
     let exe_dir = exe_path.as_deref().and_then(|p| p.parent());
     let cwd = std::env::current_dir().ok();
@@ -172,14 +174,13 @@ pub fn find_local_tier_image(paths: &AppPaths, tier: ImageTier) -> Option<PathBu
         return None;
     }
 
-    if let Some(manifest_path) = find_images_manifest_for_paths(paths) {
-        if let Ok(manifest) = ImageManifest::load_from_file(&manifest_path) {
-            if let Some(entry) = manifest.find_tier(tier) {
-                let exact = images_dir.join(&entry.filename);
-                if exact.is_file() {
-                    return Some(exact);
-                }
-            }
+    if let Some(manifest_path) = find_images_manifest_for_paths(paths)
+        && let Ok(manifest) = ImageManifest::load_from_file(&manifest_path)
+        && let Some(entry) = manifest.find_tier(tier)
+    {
+        let exact = images_dir.join(&entry.filename);
+        if exact.is_file() {
+            return Some(exact);
         }
     }
 
@@ -239,10 +240,10 @@ pub async fn probe_mirrors(mirrors: &[MirrorSource], probe_timeout: Duration) ->
 
     // Sort reachable mirrors by lowest latency, keeping unreachable ones at the end.
     results.sort_by_key(|p| p.latency_ms.unwrap_or(u64::MAX));
-    if let Some(first) = results.first_mut() {
-        if first.latency_ms.is_some() {
-            first.selected = true;
-        }
+    if let Some(first) = results.first_mut()
+        && first.latency_ms.is_some()
+    {
+        first.selected = true;
     }
     results
 }
@@ -266,15 +267,18 @@ where
     }
 
     let final_path = paths.images_dir().join(&entry.filename);
-    let part_path = paths.downloads_dir().join(format!("{}.part", entry.filename));
+    let part_path = paths
+        .downloads_dir()
+        .join(format!("{}.part", entry.filename));
 
     // If final image already exists and matches expected SHA-256, short-circuit.
     if final_path.is_file() {
         let check_path = final_path.clone();
         let expected = entry.sha256.clone();
-        let verified = tokio::task::spawn_blocking(move || verify_file_sha256(&check_path, &expected))
-            .await
-            .map_err(|e| CoreError::DownloadError(format!("hash task failed: {e}")))?;
+        let verified =
+            tokio::task::spawn_blocking(move || verify_file_sha256(&check_path, &expected))
+                .await
+                .map_err(|e| CoreError::DownloadError(format!("hash task failed: {e}")))?;
         if verified.is_ok() {
             let size = fs::metadata(&final_path)?.len();
             on_progress(DownloadProgress {
@@ -330,14 +334,8 @@ where
     let mut last_error: Option<CoreError> = None;
 
     for mirror in ordered_mirrors {
-        match download_from_single_mirror(
-            &client,
-            &mirror,
-            &part_path,
-            entry,
-            &mut on_progress,
-        )
-        .await
+        match download_from_single_mirror(&client, &mirror, &part_path, entry, &mut on_progress)
+            .await
         {
             Ok(()) => {
                 on_progress(DownloadProgress {
@@ -352,9 +350,12 @@ where
                 });
 
                 let hash_path = part_path.clone();
-                let actual_sha = tokio::task::spawn_blocking(move || compute_file_sha256(&hash_path))
-                    .await
-                    .map_err(|e| CoreError::DownloadError(format!("hash task failed: {e}")))??;
+                let actual_sha =
+                    tokio::task::spawn_blocking(move || compute_file_sha256(&hash_path))
+                        .await
+                        .map_err(|e| {
+                            CoreError::DownloadError(format!("hash task failed: {e}"))
+                        })??;
 
                 if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
                     let _ = fs::remove_file(&part_path);
@@ -437,10 +438,9 @@ where
         req = req.header(RANGE, format!("bytes={existing_len}-"));
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| CoreError::DownloadError(format!("mirror `{}` request failed: {e}", mirror.name)))?;
+    let resp = req.send().await.map_err(|e| {
+        CoreError::DownloadError(format!("mirror `{}` request failed: {e}", mirror.name))
+    })?;
 
     let status = resp.status();
     if status.as_u16() == 416 && existing_len > 0 {
@@ -559,15 +559,16 @@ pub fn import_local_image(
     drop(writer);
 
     let actual_sha = hex::encode(hasher.finalize());
-    if let Some(expected) = expected_sha256 {
-        if is_real_sha256(expected) && !actual_sha.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&part_path);
-            return Err(CoreError::HashMismatch {
-                artifact: target_filename.to_string(),
-                expected: expected.to_string(),
-                actual: actual_sha,
-            });
-        }
+    if let Some(expected) = expected_sha256
+        && is_real_sha256(expected)
+        && !actual_sha.eq_ignore_ascii_case(expected)
+    {
+        let _ = fs::remove_file(&part_path);
+        return Err(CoreError::HashMismatch {
+            artifact: target_filename.to_string(),
+            expected: expected.to_string(),
+            actual: actual_sha,
+        });
     }
 
     if final_path.exists() {
@@ -671,7 +672,9 @@ mod tests {
                                 .await;
                             return;
                         }
-                        let end = end_opt.map(|e| e.min(data.len() - 1)).unwrap_or(data.len() - 1);
+                        let end = end_opt
+                            .map(|e| e.min(data.len() - 1))
+                            .unwrap_or(data.len() - 1);
                         let slice = &data[start..=end];
                         let header = format!(
                             "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
@@ -854,7 +857,12 @@ mod tests {
         let good_sha = hex::encode(Sha256::digest(bytes));
 
         // Bad hash rejected
-        let bad = import_local_image(&paths, &src, "debian13-base-0.1.0.qcow2", Some(&"f".repeat(64)));
+        let bad = import_local_image(
+            &paths,
+            &src,
+            "debian13-base-0.1.0.qcow2",
+            Some(&"f".repeat(64)),
+        );
         assert!(matches!(bad, Err(CoreError::HashMismatch { .. })));
 
         // Good hash imported
@@ -881,23 +889,13 @@ mod tests {
         fs::write(&cwd_manifest, "{}").unwrap();
 
         // 1. When data_dir has no manifest, resolves <exe_dir>/resources/images-manifest.json before <cwd>
-        let found = resolve_images_manifest(
-            None,
-            Some(&data_dir),
-            Some(&exe_dir),
-            Some(&cwd_dir),
-        );
+        let found = resolve_images_manifest(None, Some(&data_dir), Some(&exe_dir), Some(&cwd_dir));
         assert_eq!(found.as_deref(), Some(resources_manifest.as_path()));
 
         // 2. When <data_dir>/images-manifest.json exists, it takes precedence over <exe_dir>/resources/
         let data_manifest = data_dir.join("images-manifest.json");
         fs::write(&data_manifest, "{}").unwrap();
-        let found2 = resolve_images_manifest(
-            None,
-            Some(&data_dir),
-            Some(&exe_dir),
-            Some(&cwd_dir),
-        );
+        let found2 = resolve_images_manifest(None, Some(&data_dir), Some(&exe_dir), Some(&cwd_dir));
         assert_eq!(found2.as_deref(), Some(data_manifest.as_path()));
     }
 }

@@ -102,31 +102,28 @@ fn sanitize_with_literals(input: &str, literals: &[String]) -> String {
 
 fn collect_active_secret_literals(paths: &AppPaths) -> Vec<String> {
     let mut secrets = Vec::new();
-    if let Ok(raw) = fs::read_to_string(paths.secrets_file()) {
-        if let Ok(store) = serde_json::from_str::<SecretsStore>(&raw) {
-            if !store.vnc_password.is_empty() {
-                secrets.push(store.vnc_password);
-            }
-            if !store.rdp_password.is_empty() {
-                secrets.push(store.rdp_password);
-            }
+    if let Ok(raw) = fs::read_to_string(paths.secrets_file())
+        && let Ok(store) = serde_json::from_str::<SecretsStore>(&raw)
+    {
+        if !store.vnc_password.is_empty() {
+            secrets.push(store.vnc_password);
+        }
+        if !store.rdp_password.is_empty() {
+            secrets.push(store.rdp_password);
         }
     }
-    if let Ok(raw) = fs::read_to_string(paths.runtime_state_file()) {
-        if let Ok(rt) = serde_json::from_str::<RuntimeState>(&raw) {
-            if let Some(tok) = rt.agent_token {
-                if !tok.is_empty() {
-                    secrets.push(tok);
-                }
-            }
-        }
+    if let Ok(raw) = fs::read_to_string(paths.runtime_state_file())
+        && let Ok(rt) = serde_json::from_str::<RuntimeState>(&raw)
+        && let Some(tok) = rt.agent_token
+        && !tok.is_empty()
+    {
+        secrets.push(tok);
     }
-    if let Ok(raw) = fs::read_to_string(paths.fw_cfg_file()) {
-        if let Ok(fw) = serde_json::from_str::<FwCfgPayload>(&raw) {
-            if !fw.agent_token.is_empty() {
-                secrets.push(fw.agent_token);
-            }
-        }
+    if let Ok(raw) = fs::read_to_string(paths.fw_cfg_file())
+        && let Ok(fw) = serde_json::from_str::<FwCfgPayload>(&raw)
+        && !fw.agent_token.is_empty()
+    {
+        secrets.push(fw.agent_token);
     }
     secrets
 }
@@ -248,7 +245,11 @@ mod tests {
             ),
             ..Default::default()
         };
-        fs::write(paths.runtime_state_file(), serde_json::to_string(&rt).unwrap()).unwrap();
+        fs::write(
+            paths.runtime_state_file(),
+            serde_json::to_string(&rt).unwrap(),
+        )
+        .unwrap();
         append_event(
             &paths,
             "info",

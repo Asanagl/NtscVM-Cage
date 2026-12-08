@@ -196,7 +196,11 @@ async fn main() -> Result<()> {
                 println!(
                     "Overall: {} | WHPX: {} | Recommended Accel: {:?}",
                     if report.passed { "READY" } else { "BLOCKED" },
-                    if report.whpx_available { "available" } else { "unavailable (TCG fallback)" },
+                    if report.whpx_available {
+                        "available"
+                    } else {
+                        "unavailable (TCG fallback)"
+                    },
                     report.recommended_accel
                 );
             }
@@ -210,7 +214,11 @@ async fn main() -> Result<()> {
                         if !cli.json {
                             eprintln!(
                                 "[{:?}] {} {}/{} bytes ({} B/s)",
-                                p.phase, p.mirror_name, p.downloaded_bytes, p.total_bytes, p.speed_bps
+                                p.phase,
+                                p.mirror_name,
+                                p.downloaded_bytes,
+                                p.total_bytes,
+                                p.speed_bps
                             );
                         }
                     })
@@ -402,7 +410,10 @@ async fn main() -> Result<()> {
             let paths = manager.effective_paths()?;
             let ssh_cfg = paths.ssh_config_file();
             if !ssh_cfg.is_file() {
-                bail!("SSH config not found at {}; start the VM first", ssh_cfg.display());
+                bail!(
+                    "SSH config not found at {}; start the VM first",
+                    ssh_cfg.display()
+                );
             }
             let status = Command::new("ssh")
                 .arg("-F")

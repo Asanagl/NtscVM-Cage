@@ -72,8 +72,13 @@ fn check_windows_version() -> (u32, DoctorCheck) {
                     id: "windows_version".into(),
                     name: "Windows 系统版本与架构".into(),
                     status: CheckStatus::Fail,
-                    message: format!("不支持的 CPU 架构 ({})，需要 x86_64", std::env::consts::ARCH),
-                    remediation: Some("请在 x64 架构的 Windows 10 22H2+ 或 Windows 11 上运行".into()),
+                    message: format!(
+                        "不支持的 CPU 架构 ({})，需要 x86_64",
+                        std::env::consts::ARCH
+                    ),
+                    remediation: Some(
+                        "请在 x64 架构的 Windows 10 22H2+ 或 Windows 11 上运行".into(),
+                    ),
                     blocking: true,
                 },
             );
@@ -101,7 +106,9 @@ fn check_windows_version() -> (u32, DoctorCheck) {
                     message: format!(
                         "当前系统版本过低 (Build {build})，最低要求 Windows 10 22H2 (Build {MIN_WINDOWS_BUILD})"
                     ),
-                    remediation: Some("请通过 Windows Update 升级至 Windows 10 22H2 或 Windows 11".into()),
+                    remediation: Some(
+                        "请通过 Windows Update 升级至 Windows 10 22H2 或 Windows 11".into(),
+                    ),
                     blocking: true,
                 },
             )
@@ -152,7 +159,9 @@ fn check_disk_space(storage_root: &Path) -> (u64, DoctorCheck) {
                 message: format!(
                     "可用空间 {free_gib:.1} GiB（满足仅终端模式，图形桌面版建议 8 GiB 以上）"
                 ),
-                remediation: Some("如需使用图形桌面与抓包录制，建议迁移数据目录至更大空间分区".into()),
+                remediation: Some(
+                    "如需使用图形桌面与抓包录制，建议迁移数据目录至更大空间分区".into(),
+                ),
                 blocking: false,
             },
         )
@@ -188,7 +197,8 @@ fn check_webview2() -> DoctorCheck {
             id: "webview2".into(),
             name: "Microsoft Edge WebView2 运行时".into(),
             status: CheckStatus::Warn,
-            message: "未检测到 WebView2 Evergreen Runtime（桌面 UI 需要此组件，CLI 不受影响）".into(),
+            message: "未检测到 WebView2 Evergreen Runtime（桌面 UI 需要此组件，CLI 不受影响）"
+                .into(),
             remediation: Some("请安装 Microsoft Edge WebView2 Evergreen Runtime".into()),
             blocking: false,
         }
@@ -258,7 +268,9 @@ fn check_qemu_runtime(paths: &AppPaths) -> DoctorCheck {
             id: "qemu_runtime".into(),
             name: "内置 QEMU 运行时与安全策略 (SAC/AV)".into(),
             status: CheckStatus::Fail,
-            message: "未找到内置 qemu-system-x86_64.exe，请先运行 `cargo xtask fetch-runtime` 或重新安装".into(),
+            message:
+                "未找到内置 qemu-system-x86_64.exe，请先运行 `cargo xtask fetch-runtime` 或重新安装"
+                    .into(),
             remediation: Some("cargo xtask fetch-runtime".into()),
             blocking: true,
         };
@@ -310,7 +322,8 @@ fn check_qemu_runtime(paths: &AppPaths) -> DoctorCheck {
                 status: CheckStatus::Fail,
                 message: format!("QEMU 试运行失败 ({:?}): {stderr}", out.status.code()),
                 remediation: Some(
-                    "请检查 Windows Defender / 智能应用控制 (SAC) 是否拦截了 QEMU 运行时 DLL".into(),
+                    "请检查 Windows Defender / 智能应用控制 (SAC) 是否拦截了 QEMU 运行时 DLL"
+                        .into(),
                 ),
                 blocking: true,
             }
@@ -318,8 +331,12 @@ fn check_qemu_runtime(paths: &AppPaths) -> DoctorCheck {
         Err(err) => {
             let os_code = err.raw_os_error();
             let detail = match os_code {
-                Some(4551) => "被 Windows 11 智能应用控制 (SAC) 策略拦截 (OS Error 4551)".to_string(),
-                Some(5) | Some(740) => format!("被系统权限或杀毒软件拦截 (OS Error {os_code:?}): {err}"),
+                Some(4551) => {
+                    "被 Windows 11 智能应用控制 (SAC) 策略拦截 (OS Error 4551)".to_string()
+                }
+                Some(5) | Some(740) => {
+                    format!("被系统权限或杀毒软件拦截 (OS Error {os_code:?}): {err}")
+                }
                 _ => format!("无法启动 {}: {err}", qemu_bin.display()),
             };
             DoctorCheck {
@@ -328,7 +345,8 @@ fn check_qemu_runtime(paths: &AppPaths) -> DoctorCheck {
                 status: CheckStatus::Fail,
                 message: detail,
                 remediation: Some(
-                    "请将 NtscVM-Cage 安装目录加入安全软件白名单，或检查 Windows 智能应用控制设置".into(),
+                    "请将 NtscVM-Cage 安装目录加入安全软件白名单，或检查 Windows 智能应用控制设置"
+                        .into(),
                 ),
                 blocking: true,
             }
@@ -344,7 +362,10 @@ fn check_qemu_runtime(paths: &AppPaths) -> DoctorCheck {
 fn to_wide(s: &str) -> Vec<u16> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -471,7 +492,7 @@ fn detect_whpx_available() -> bool {
         return false;
     }
 
-    let proc = unsafe { GetProcAddress(module, b"WHvGetCapability\0".as_ptr()) };
+    let proc = unsafe { GetProcAddress(module, c"WHvGetCapability".as_ptr().cast::<u8>()) };
     let available = if let Some(func_ptr) = proc {
         let get_cap: WhvGetCapabilityFn = unsafe { std::mem::transmute(func_ptr) };
         // WHV_CAPABILITY is an 8-byte union; pass a full u64 buffer.

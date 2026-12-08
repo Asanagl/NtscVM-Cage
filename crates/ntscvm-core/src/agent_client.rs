@@ -169,10 +169,7 @@ impl AgentTransport for AgentClient {
         Self::decode_response(resp).await
     }
 
-    async fn set_network_proxy(
-        &self,
-        req: &ProxyConfigRequest,
-    ) -> CoreResult<ProxyConfigResponse> {
+    async fn set_network_proxy(&self, req: &ProxyConfigRequest) -> CoreResult<ProxyConfigResponse> {
         let resp = self
             .http
             .post(self.endpoint("/v1/network/proxy"))
@@ -187,10 +184,11 @@ impl AgentTransport for AgentClient {
     }
 
     async fn list_files(&self, path: &str) -> CoreResult<FileListResponse> {
-        let mut url = Url::parse(&self.endpoint("/v1/files")).map_err(|e| CoreError::AgentError {
-            status: None,
-            message: e.to_string(),
-        })?;
+        let mut url =
+            Url::parse(&self.endpoint("/v1/files")).map_err(|e| CoreError::AgentError {
+                status: None,
+                message: e.to_string(),
+            })?;
         url.query_pairs_mut().append_pair("path", path);
 
         let resp = self
@@ -205,7 +203,11 @@ impl AgentTransport for AgentClient {
         Self::decode_response(resp).await
     }
 
-    async fn upload_file(&self, remote_path: &str, data: Vec<u8>) -> CoreResult<FileUploadResponse> {
+    async fn upload_file(
+        &self,
+        remote_path: &str,
+        data: Vec<u8>,
+    ) -> CoreResult<FileUploadResponse> {
         let normalized = remote_path.replace('\\', "/");
         let trimmed = normalized.trim();
         let rel_path = trimmed
@@ -241,11 +243,12 @@ impl AgentTransport for AgentClient {
     }
 
     async fn download_file(&self, remote_path: &str) -> CoreResult<Vec<u8>> {
-        let mut url =
-            Url::parse(&self.endpoint("/v1/files/download")).map_err(|e| CoreError::AgentError {
+        let mut url = Url::parse(&self.endpoint("/v1/files/download")).map_err(|e| {
+            CoreError::AgentError {
                 status: None,
                 message: e.to_string(),
-            })?;
+            }
+        })?;
         url.query_pairs_mut().append_pair("path", remote_path);
 
         let resp = self
@@ -328,8 +331,10 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.contains("authorization: Bearer secret-bearer-token-1234")
-                    || req.contains("Authorization: Bearer secret-bearer-token-1234"));
+                assert!(
+                    req.contains("authorization: Bearer secret-bearer-token-1234")
+                        || req.contains("Authorization: Bearer secret-bearer-token-1234")
+                );
 
                 let body = if req.starts_with("GET /v1/healthz") {
                     r#"{"ready":true,"uptime_sec":42,"cpu_percent":5.0,"memory":{"total_bytes":1610612736,"used_bytes":268435456,"percent":16.6},"disk":{"root_total_bytes":34359738368,"root_used_bytes":1073741824,"home_total_bytes":34359738368,"home_used_bytes":0},"network":{"interface":"eth0","rx_bytes":100,"tx_bytes":50},"desktop":{"mode":"none","status":"stopped","vnc_port":5901,"novnc_port":6080,"rdp_port":3389},"capture":{"active":false},"listening_ports":[]}"#

@@ -128,8 +128,7 @@ mod imp {
 
         /// Assign an existing process by PID to this Job Object.
         pub fn assign_pid(&self, pid: u32) -> CoreResult<()> {
-            let proc_handle =
-                unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
             if proc_handle == 0 {
                 let err = unsafe { GetLastError() };
                 return Err(CoreError::JobObjectError(format!(
@@ -319,9 +318,7 @@ mod tests {
 
         job.assign_std_child(&child)
             .expect("assign child to JobObject");
-        assert!(
-            unsafe { job.contains_raw_handle(child.as_raw_handle()) }.expect("IsProcessInJob")
-        );
+        assert!(unsafe { job.contains_raw_handle(child.as_raw_handle()) }.expect("IsProcessInJob"));
 
         let started = Instant::now();
         // Dropping `job` closes the kernel Job handle, triggering JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.

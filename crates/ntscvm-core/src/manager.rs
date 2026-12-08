@@ -13,8 +13,8 @@ use tokio::time::sleep;
 use crate::agent_client::AgentClient;
 use crate::arch::{
     AgentTransport, CoreError, CoreResult, FwCfgPayload, GUEST_NOVNC_WS_PORT, GUEST_SSH_PORT,
-    GUEST_XRDP_PORT, HealthSnapshot, ImageTier, PortForwardRule, Protocol, ResetMode,
-    RuntimeState, VmConfig, VmLifecycle, VmState, async_trait,
+    GUEST_XRDP_PORT, HealthSnapshot, ImageTier, PortForwardRule, Protocol, ResetMode, RuntimeState,
+    VmConfig, VmLifecycle, VmState, async_trait,
 };
 use crate::config::{
     atomic_write_json, load_config, remove_port_forward as remove_config_pf,
@@ -217,26 +217,26 @@ impl VmManager {
         let mut cfg = self.load_config()?;
         let old_paths = resolve_paths_with_config(&self.base_paths, &cfg);
         let new_dir_owned = new_dir.to_path_buf();
-        let migrated = tokio::task::spawn_blocking(move || old_paths.migrate_storage_dir(&new_dir_owned))
-            .await
-            .map_err(|e| CoreError::Other(format!("migration task failed: {e}")))??;
+        let migrated =
+            tokio::task::spawn_blocking(move || old_paths.migrate_storage_dir(&new_dir_owned))
+                .await
+                .map_err(|e| CoreError::Other(format!("migration task failed: {e}")))??;
 
         // Rebase any pre-existing system.qcow2 onto relative ../images/<backing> so absolute paths never break.
-        if migrated.system_disk().is_file() {
-            if let (Some(qemu_img), Some(backing)) = (
+        if migrated.system_disk().is_file()
+            && let (Some(qemu_img), Some(backing)) = (
                 migrated.qemu_img_binary(),
                 find_local_tier_image(&migrated, cfg.tier),
-            ) {
-                if let Some(fname) = backing.file_name().and_then(|n| n.to_str()) {
-                    let sys_disk = migrated.system_disk();
-                    let fname_owned = fname.to_string();
-                    tokio::task::spawn_blocking(move || {
-                        rebase_system_overlay_relative(&qemu_img, &sys_disk, &fname_owned)
-                    })
-                    .await
-                    .map_err(|e| CoreError::DiskImageError(format!("rebase task failed: {e}")))??;
-                }
-            }
+            )
+            && let Some(fname) = backing.file_name().and_then(|n| n.to_str())
+        {
+            let sys_disk = migrated.system_disk();
+            let fname_owned = fname.to_string();
+            tokio::task::spawn_blocking(move || {
+                rebase_system_overlay_relative(&qemu_img, &sys_disk, &fname_owned)
+            })
+            .await
+            .map_err(|e| CoreError::DiskImageError(format!("rebase task failed: {e}")))??;
         }
 
         cfg.storage_dir = migrated
@@ -293,10 +293,10 @@ impl VmManager {
                     ))
                 })?;
             download_image(&paths, backing_entry, &mut on_progress).await?;
-        } else if tier == ImageTier::Desktop {
-            if let Some(base_entry) = manifest.find_tier(ImageTier::Base) {
-                download_image(&paths, base_entry, &mut on_progress).await?;
-            }
+        } else if tier == ImageTier::Desktop
+            && let Some(base_entry) = manifest.find_tier(ImageTier::Base)
+        {
+            download_image(&paths, base_entry, &mut on_progress).await?;
         }
 
         download_image(&paths, entry, &mut on_progress).await?;
@@ -384,18 +384,22 @@ impl VmManager {
         let rt = self.read_runtime_state()?;
 
         // If replacing an existing active rule on the same ID/host_port while running, remove old QMP rule first.
-        let existing_match = cfg.port_forwards.iter().find(|r| {
-            r.id == rule.id
-                || (r.protocol == rule.protocol
-                    && r.bind_addr == rule.bind_addr
-                    && r.host_port == rule.host_port)
-        }).cloned();
+        let existing_match = cfg
+            .port_forwards
+            .iter()
+            .find(|r| {
+                r.id == rule.id
+                    || (r.protocol == rule.protocol
+                        && r.bind_addr == rule.bind_addr
+                        && r.host_port == rule.host_port)
+            })
+            .cloned();
 
         if rt.state == VmState::Running {
-            if let Some(ref prev) = existing_match {
-                if prev.enabled {
-                    let _ = self.apply_qmp_hostfwd_remove(&rt, prev).await;
-                }
+            if let Some(ref prev) = existing_match
+                && prev.enabled
+            {
+                let _ = self.apply_qmp_hostfwd_remove(&rt, prev).await;
             }
             if rule.enabled {
                 check_host_port_available(rule.protocol, &rule.bind_addr, rule.host_port)?;
@@ -555,7 +559,12 @@ impl VmManager {
         })?;
 
         if !paths.system_disk().is_file() {
-            create_system_overlay(&qemu_img, &backing_image, &paths.system_disk(), cfg.system_disk_gb)?;
+            create_system_overlay(
+                &qemu_img,
+                &backing_image,
+                &paths.system_disk(),
+                cfg.system_disk_gb,
+            )?;
         }
         if !paths.home_disk().is_file() {
             create_home_disk(&qemu_img, &paths.home_disk(), cfg.home_disk_gb, false)?;
@@ -747,25 +756,25 @@ impl VmManager {
                 self.record_boot_failure(&paths, &mut starting_state, msg.clone());
                 return Err(CoreError::QemuProcessError(msg));
             }
-            if let Ok(hz) = agent.healthz().await {
-                if hz.ready {
-                    {
-                        let mut session = self.session.lock().await;
-                        session.child = Some(child);
-                        session.job = job;
-                        session.qmp = Some(qmp);
-                    }
-                    starting_state.state = VmState::Running;
-                    self.persist_runtime_state(&paths, &starting_state)?;
-                    let _ = append_event(
-                        &self.base_paths,
-                        "info",
-                        "vm",
-                        "Guest ntscvm-agent ready",
-                        serde_json::json!({ "uptime_sec": hz.uptime_sec }),
-                    );
-                    return Ok(starting_state);
+            if let Ok(hz) = agent.healthz().await
+                && hz.ready
+            {
+                {
+                    let mut session = self.session.lock().await;
+                    session.child = Some(child);
+                    session.job = job;
+                    session.qmp = Some(qmp);
                 }
+                starting_state.state = VmState::Running;
+                self.persist_runtime_state(&paths, &starting_state)?;
+                let _ = append_event(
+                    &self.base_paths,
+                    "info",
+                    "vm",
+                    "Guest ntscvm-agent ready",
+                    serde_json::json!({ "uptime_sec": hz.uptime_sec }),
+                );
+                return Ok(starting_state);
             }
             sleep(Duration::from_millis(500)).await;
         }
@@ -806,9 +815,9 @@ impl VmManager {
             }
             session.qmp = None;
         }
-        let qmp_port = rt.qmp_port.ok_or_else(|| {
-            CoreError::QmpError("no active QMP port found for running VM".into())
-        })?;
+        let qmp_port = rt
+            .qmp_port
+            .ok_or_else(|| CoreError::QmpError("no active QMP port found for running VM".into()))?;
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
         let qmp = QmpClient::connect(addr, DEFAULT_QMP_COMMAND_TIMEOUT).await?;
         session.qmp = Some(qmp);
@@ -908,17 +917,17 @@ impl VmLifecycle for VmManager {
 
         // 1. Send QMP system_powerdown for graceful Linux ACPI shutdown
         let mut session = self.session.lock().await;
-        if let Some(ref qmp) = session.qmp {
-            if qmp.state().await != QmpSessionState::Ready {
-                session.qmp = None;
-            }
+        if let Some(ref qmp) = session.qmp
+            && qmp.state().await != QmpSessionState::Ready
+        {
+            session.qmp = None;
         }
-        if session.qmp.is_none() {
-            if let Some(qmp_port) = rt.qmp_port {
-                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
-                if let Ok(client) = QmpClient::connect(addr, DEFAULT_QMP_COMMAND_TIMEOUT).await {
-                    session.qmp = Some(client);
-                }
+        if session.qmp.is_none()
+            && let Some(qmp_port) = rt.qmp_port
+        {
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
+            if let Ok(client) = QmpClient::connect(addr, DEFAULT_QMP_COMMAND_TIMEOUT).await {
+                session.qmp = Some(client);
             }
         }
 
@@ -946,11 +955,11 @@ impl VmLifecycle for VmManager {
             let mut exited = detached_pid.is_none_or(|pid| !is_pid_alive(pid));
             while !exited && Instant::now() < deadline {
                 sleep(Duration::from_millis(500)).await;
-                if let Some(pid) = detached_pid {
-                    if !is_pid_alive(pid) {
-                        exited = true;
-                        break;
-                    }
+                if let Some(pid) = detached_pid
+                    && !is_pid_alive(pid)
+                {
+                    exited = true;
+                    break;
                 }
             }
             if !exited {
@@ -965,10 +974,8 @@ impl VmLifecycle for VmManager {
                     }
                     sleep(Duration::from_millis(250)).await;
                 }
-                if !exited {
-                    if let Some(pid) = detached_pid {
-                        terminate_pid(pid);
-                    }
+                if !exited && let Some(pid) = detached_pid {
+                    terminate_pid(pid);
                 }
             }
         }

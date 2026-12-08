@@ -249,15 +249,15 @@ fn repo_root() -> Result<PathBuf> {
 
 fn load_dependencies(root: &Path) -> Result<DependenciesManifest> {
     let path = root.join("dependencies.json");
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
     serde_json::from_str(&raw).context("failed to parse dependencies.json")
 }
 
 fn load_images_manifest(root: &Path) -> Result<ImagesManifest> {
     let path = root.join("images-manifest.json");
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
     serde_json::from_str(&raw).context("failed to parse images-manifest.json")
 }
 
@@ -337,7 +337,9 @@ fn cmd_fetch_runtime(root: &Path, from_local: Option<&Path>, force: bool) -> Res
     let dest_dir = root.join("runtime").join("qemu");
     let manifest_path = dest_dir.join("runtime-manifest.json");
 
-    if !force && manifest_path.is_file() && verify_runtime_dir(&dest_dir, &deps.qemu_runtime).is_ok()
+    if !force
+        && manifest_path.is_file()
+        && verify_runtime_dir(&dest_dir, &deps.qemu_runtime).is_ok()
     {
         println!(
             "runtime/qemu/ already verified ({} files). Use --force to re-import.",
@@ -350,7 +352,10 @@ fn cmd_fetch_runtime(root: &Path, from_local: Option<&Path>, force: bool) -> Res
 
     let source_mode = if let Some(local_dir) = from_local {
         if !local_dir.is_dir() {
-            bail!("--from-local directory does not exist: {}", local_dir.display());
+            bail!(
+                "--from-local directory does not exist: {}",
+                local_dir.display()
+            );
         }
         println!("Verifying local QEMU runtime in {}...", local_dir.display());
         let _ = verify_runtime_dir(local_dir, &deps.qemu_runtime)?;
@@ -475,10 +480,10 @@ fn fetch_live_debian_sha512(sums_url: &str, filename: &str) -> Result<String> {
         .text()?;
     for line in body.lines() {
         let mut parts = line.split_whitespace();
-        if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
-            if name == filename {
-                return Ok(hash.to_string());
-            }
+        if let (Some(hash), Some(name)) = (parts.next(), parts.next())
+            && name == filename
+        {
+            return Ok(hash.to_string());
         }
     }
     bail!("{} not found in {}", filename, sums_url)
@@ -488,11 +493,21 @@ fn update_dependencies_debian_hash(root: &Path, new_hash: &str) -> Result<()> {
     let path = root.join("dependencies.json");
     let raw = fs::read_to_string(&path)?;
     let mut json: serde_json::Value = serde_json::from_str(&raw)?;
-    if let Some(obj) = json.get_mut("debian13GenericCloud").and_then(|v| v.as_object_mut()) {
-        obj.insert("hash".to_string(), serde_json::Value::String(new_hash.to_string()));
+    if let Some(obj) = json
+        .get_mut("debian13GenericCloud")
+        .and_then(|v| v.as_object_mut())
+    {
+        obj.insert(
+            "hash".to_string(),
+            serde_json::Value::String(new_hash.to_string()),
+        );
     }
     fs::write(&path, serde_json::to_string_pretty(&json)?)?;
-    println!("Updated {} with latest upstream SHA-512: {}", path.display(), new_hash);
+    println!(
+        "Updated {} with latest upstream SHA-512: {}",
+        path.display(),
+        new_hash
+    );
     Ok(())
 }
 
@@ -515,7 +530,12 @@ fn cmd_build_guest(
         .images
         .iter()
         .position(|img| img.variant == variant.as_str())
-        .with_context(|| format!("variant '{}' not found in images-manifest.json", variant.as_str()))?;
+        .with_context(|| {
+            format!(
+                "variant '{}' not found in images-manifest.json",
+                variant.as_str()
+            )
+        })?;
 
     let version = version_override.unwrap_or_else(|| images.images[entry_idx].version.clone());
     let base_filename = format!("debian13-base-{version}.qcow2");
@@ -536,21 +556,51 @@ fn cmd_build_guest(
     let agent_dir = root.join("guest").join("agent");
 
     if dry_run {
-        println!("=== build-guest --dry-run (variant: {}) ===", variant.as_str());
+        println!(
+            "=== build-guest --dry-run (variant: {}) ===",
+            variant.as_str()
+        );
         println!(
             "Upstream Debian 13 image ({}): {}",
             deps.debian13_generic_cloud.version, deps.debian13_generic_cloud.url
         );
         if !deps.debian13_generic_cloud.mirrors.is_empty() {
-            println!("Fallback mirrors: {}", deps.debian13_generic_cloud.mirrors.join(", "));
+            println!(
+                "Fallback mirrors: {}",
+                deps.debian13_generic_cloud.mirrors.join(", ")
+            );
         }
         println!("Expected SHA-512: {}", deps.debian13_generic_cloud.hash);
-        println!("QEMU binary: {} (exists: {})", qemu_bin.display(), qemu_bin.is_file());
-        println!("qemu-img binary: {} (exists: {})", qemu_img.display(), qemu_img.is_file());
-        println!("Guest template: {} (exists: {})", user_data_tpl.display(), user_data_tpl.is_file());
-        println!("Packages list: {} (exists: {})", packages_file.display(), packages_file.is_file());
-        println!("Finalize script: {} (exists: {})", finalize_sh.display(), finalize_sh.is_file());
-        println!("Guest agent dir: {} (exists: {})", agent_dir.display(), agent_dir.is_dir());
+        println!(
+            "QEMU binary: {} (exists: {})",
+            qemu_bin.display(),
+            qemu_bin.is_file()
+        );
+        println!(
+            "qemu-img binary: {} (exists: {})",
+            qemu_img.display(),
+            qemu_img.is_file()
+        );
+        println!(
+            "Guest template: {} (exists: {})",
+            user_data_tpl.display(),
+            user_data_tpl.is_file()
+        );
+        println!(
+            "Packages list: {} (exists: {})",
+            packages_file.display(),
+            packages_file.is_file()
+        );
+        println!(
+            "Finalize script: {} (exists: {})",
+            finalize_sh.display(),
+            finalize_sh.is_file()
+        );
+        println!(
+            "Guest agent dir: {} (exists: {})",
+            agent_dir.display(),
+            agent_dir.is_dir()
+        );
         println!(
             "NoCloud HTTP: http://10.0.2.2:<ephemeral_port>/ serving /user-data, /meta-data, /packages.txt, /agent.tar.gz, /finalize.sh via -smbios type=1,serial=ds=nocloud;s=http://10.0.2.2:<port>/"
         );
@@ -579,7 +629,10 @@ fn cmd_build_guest(
                 );
             }
         }
-        println!("Manifest update target: {}", root.join("images-manifest.json").display());
+        println!(
+            "Manifest update target: {}",
+            root.join("images-manifest.json").display()
+        );
         return Ok(());
     }
 
@@ -957,25 +1010,42 @@ fn cmd_bundle(root: &Path, check_only: bool) -> Result<()> {
     let runtime_manifest = runtime_dir.join("runtime-manifest.json");
 
     println!("Checking NtscVM-Cage packaging readiness...");
-    println!("  dependencies.json: OK (qemuRuntime v{})", deps.qemu_runtime.version);
-    println!("  images-manifest.json: OK ({} entries)", images.images.len());
+    println!(
+        "  dependencies.json: OK (qemuRuntime v{})",
+        deps.qemu_runtime.version
+    );
+    println!(
+        "  images-manifest.json: OK ({} entries)",
+        images.images.len()
+    );
 
     verify_runtime_dir(&runtime_dir, &deps.qemu_runtime)
         .context("runtime/qemu verification failed")?;
     if !runtime_manifest.is_file() {
         bail!("missing {}", runtime_manifest.display());
     }
-    println!("  runtime/qemu/: OK ({} verified files)", deps.qemu_runtime.required_files.len());
+    println!(
+        "  runtime/qemu/: OK ({} verified files)",
+        deps.qemu_runtime.required_files.len()
+    );
 
     let tauri_conf = root.join("app").join("src-tauri").join("tauri.conf.json");
     let ui_dist = root.join("app").join("ui").join("dist");
     println!(
         "  app/src-tauri/tauri.conf.json: {}",
-        if tauri_conf.is_file() { "present" } else { "pending (desktop-ui)" }
+        if tauri_conf.is_file() {
+            "present"
+        } else {
+            "pending (desktop-ui)"
+        }
     );
     println!(
         "  app/ui/dist/: {}",
-        if ui_dist.is_dir() { "present" } else { "pending (pnpm build)" }
+        if ui_dist.is_dir() {
+            "present"
+        } else {
+            "pending (pnpm build)"
+        }
     );
 
     if !check_only {
@@ -998,7 +1068,10 @@ fn cmd_bundle(root: &Path, check_only: bool) -> Result<()> {
 fn find_windows_sdk_tool(tool_name: &str) -> Result<PathBuf> {
     let kits_bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if !kits_bin.is_dir() {
-        bail!("Windows Kits 10 bin directory not found at {}", kits_bin.display());
+        bail!(
+            "Windows Kits 10 bin directory not found at {}",
+            kits_bin.display()
+        );
     }
     let mut versions: Vec<PathBuf> = fs::read_dir(&kits_bin)?
         .filter_map(|e| e.ok().map(|x| x.path()))
@@ -1012,7 +1085,11 @@ fn find_windows_sdk_tool(tool_name: &str) -> Result<PathBuf> {
             return Ok(candidate);
         }
     }
-    bail!("{} not found under {}\\*\\x64\\", tool_name, kits_bin.display())
+    bail!(
+        "{} not found under {}\\*\\x64\\",
+        tool_name,
+        kits_bin.display()
+    )
 }
 
 fn xml_escape(input: &str) -> String {
@@ -1113,7 +1190,11 @@ fn cmd_package_msix(
     fs::create_dir_all(staging.join("runtime").join("qemu"))?;
 
     // 1. GUI executable
-    let tauri_release = root.join("app").join("src-tauri").join("target").join("release");
+    let tauri_release = root
+        .join("app")
+        .join("src-tauri")
+        .join("target")
+        .join("release");
     let gui_src = [
         tauri_release.join("NtscVM-Cage.exe"),
         tauri_release.join("ntscvm-cage-tauri.exe"),
@@ -1147,8 +1228,14 @@ fn cmd_package_msix(
     verify_runtime_dir(&qemu_src, &deps.qemu_runtime)
         .context("runtime/qemu SHA-256 verification failed before MSIX packaging")?;
     copy_dir_recursive(&qemu_src, &staging.join("runtime").join("qemu"))?;
-    fs::copy(root.join("images-manifest.json"), staging.join("images-manifest.json"))?;
-    fs::copy(root.join("dependencies.json"), staging.join("dependencies.json"))?;
+    fs::copy(
+        root.join("images-manifest.json"),
+        staging.join("images-manifest.json"),
+    )?;
+    fs::copy(
+        root.join("dependencies.json"),
+        staging.join("dependencies.json"),
+    )?;
 
     // 4. Visual assets
     let icons_dir = root.join("app").join("src-tauri").join("icons");
@@ -1166,14 +1253,20 @@ fn cmd_package_msix(
     }
 
     // 5. Render AppxManifest.xml with XML escaping
-    let tpl_path = root.join("packaging").join("msix").join("AppxManifest.xml.tpl");
+    let tpl_path = root
+        .join("packaging")
+        .join("msix")
+        .join("AppxManifest.xml.tpl");
     let tpl = fs::read_to_string(&tpl_path)
         .with_context(|| format!("failed to read {}", tpl_path.display()))?;
     let rendered = tpl
         .replace("{{IDENTITY_NAME}}", &xml_escape(identity_name))
         .replace("{{PUBLISHER}}", &xml_escape(publisher))
         .replace("{{DISPLAY_NAME}}", &xml_escape(display_name))
-        .replace("{{PUBLISHER_DISPLAY_NAME}}", &xml_escape(publisher_display_name))
+        .replace(
+            "{{PUBLISHER_DISPLAY_NAME}}",
+            &xml_escape(publisher_display_name),
+        )
         .replace("{{VERSION_4PART}}", &xml_escape(version));
     fs::write(staging.join("AppxManifest.xml"), rendered)?;
 
@@ -1261,7 +1354,11 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
     }
     fs::create_dir_all(staging.join("runtime").join("qemu"))?;
 
-    let tauri_release = root.join("app").join("src-tauri").join("target").join("release");
+    let tauri_release = root
+        .join("app")
+        .join("src-tauri")
+        .join("target")
+        .join("release");
     let gui_src = [
         tauri_release.join("NtscVM-Cage.exe"),
         tauri_release.join("ntscvm-cage-tauri.exe"),
@@ -1294,10 +1391,18 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
         .context("runtime/qemu SHA-256 verification failed before portable packaging")?;
     copy_dir_recursive(&qemu_src, &staging.join("runtime").join("qemu"))?;
 
-    for file in ["images-manifest.json", "dependencies.json", "README.md", "LICENSE"] {
+    for file in [
+        "images-manifest.json",
+        "dependencies.json",
+        "README.md",
+        "LICENSE",
+    ] {
         let src = root.join(file);
         if !src.is_file() {
-            bail!("Missing required file for portable bundle: {}", src.display());
+            bail!(
+                "Missing required file for portable bundle: {}",
+                src.display()
+            );
         }
         fs::copy(&src, staging.join(file))?;
     }
@@ -1313,7 +1418,11 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
     zip_dir_recursive(&staging, &zip_path)?;
 
     let size = fs::metadata(&zip_path)?.len();
-    println!("Portable zip packaged: {} ({} bytes)", zip_path.display(), size);
+    println!(
+        "Portable zip packaged: {} ({} bytes)",
+        zip_path.display(),
+        size
+    );
     Ok(())
 }
 
@@ -1323,10 +1432,10 @@ fn cmd_package_qemu_runtime(root: &Path) -> Result<()> {
     verify_runtime_dir(&qemu_src, &deps.qemu_runtime)
         .context("runtime/qemu SHA-256 verification failed")?;
 
-    let zip_path = root
-        .join("target")
-        .join("bundle")
-        .join(format!("qemu-windows-amd64-{}.zip", deps.qemu_runtime.version));
+    let zip_path = root.join("target").join("bundle").join(format!(
+        "qemu-windows-amd64-{}.zip",
+        deps.qemu_runtime.version
+    ));
     zip_dir_recursive(&qemu_src, &zip_path)?;
     let (sha256, size) = sha256_file(&zip_path)?;
     println!(

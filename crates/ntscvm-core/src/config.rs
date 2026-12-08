@@ -248,7 +248,10 @@ mod tests {
             enabled: true,
         };
         let err = upsert_port_forward(&mut cfg, lan_rule.clone(), false).unwrap_err();
-        assert!(matches!(err, CoreError::LanExposureUnconfirmed { port: 8080 }));
+        assert!(matches!(
+            err,
+            CoreError::LanExposureUnconfirmed { port: 8080 }
+        ));
 
         upsert_port_forward(&mut cfg, lan_rule, true).unwrap();
         save_config(&paths, &cfg).unwrap();

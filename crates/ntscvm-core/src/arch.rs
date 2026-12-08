@@ -365,7 +365,11 @@ pub struct DetectedPort {
     pub process_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
-    #[serde(default = "default_any_addr", alias = "listen_addr", alias = "bindAddr")]
+    #[serde(
+        default = "default_any_addr",
+        alias = "listen_addr",
+        alias = "bindAddr"
+    )]
     pub bind_addr: String,
 }
 
@@ -545,7 +549,11 @@ pub struct DoctorCheck {
     pub name: String,
     pub status: CheckStatus,
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "remediation_cmd")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "remediation_cmd"
+    )]
     pub remediation: Option<String>,
     #[serde(default)]
     pub blocking: bool,
@@ -996,7 +1004,8 @@ pub trait AgentTransport: Send + Sync {
     async fn select_apt_mirror(&self, req: &AptMirrorRequest) -> CoreResult<AptMirrorResponse>;
     async fn set_network_proxy(&self, req: &ProxyConfigRequest) -> CoreResult<ProxyConfigResponse>;
     async fn list_files(&self, path: &str) -> CoreResult<FileListResponse>;
-    async fn upload_file(&self, remote_path: &str, data: Vec<u8>) -> CoreResult<FileUploadResponse>;
+    async fn upload_file(&self, remote_path: &str, data: Vec<u8>)
+    -> CoreResult<FileUploadResponse>;
     async fn download_file(&self, remote_path: &str) -> CoreResult<Vec<u8>>;
     async fn capture_start(&self, req: &CaptureStartRequest) -> CoreResult<CaptureStartResponse>;
     async fn capture_stop(&self) -> CoreResult<CaptureStopResponse>;

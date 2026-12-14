@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -9,14 +9,15 @@ use chrono::DateTime;
 use ntscvm_core::downloader::{ImageManifest, find_images_manifest, probe_mirrors};
 use ntscvm_core::{
     AgentTransport, AppSnapshot, AptMirrorRequest, CaptureStartRequest, DesktopMode, DoctorReport,
-    ExecRequest, ImageTier, MirrorProbe, PortForwardRule, Protocol, ProxyConfigRequest, ResetMode,
-    RuntimeState, VmConfig, VmLifecycle, VmManager, VmState,
+    ExecRequest, HostMetricsSampler, ImageTier, MirrorProbe, PortForwardRule, Protocol,
+    ProxyConfigRequest, ResetMode, RuntimeState, VmConfig, VmLifecycle, VmManager, VmState,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 pub struct AppState {
     pub manager: Arc<VmManager>,
+    pub host_sampler: Mutex<HostMetricsSampler>,
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -137,10 +138,16 @@ async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, Str
     } else {
         None
     };
+    let host = state
+        .host_sampler
+        .lock()
+        .ok()
+        .map(|mut sampler| sampler.sample(runtime.qemu_pid));
     Ok(AppSnapshot {
         config,
         runtime,
         health,
+        host,
     })
 }
 
@@ -600,7 +607,10 @@ pub fn run() {
         .expect("another NtscVM-Cage instance is already running for this data directory");
 
     let app = tauri::Builder::default()
-        .manage(AppState { manager })
+        .manage(AppState {
+            manager,
+            host_sampler: Mutex::new(HostMetricsSampler::new()),
+        })
         .invoke_handler(tauri::generate_handler![
             cmd_doctor,
             cmd_get_snapshot,
@@ -636,18 +646,18 @@ pub fn run() {
 
     let shutdown_done = Arc::new(AtomicBool::new(false));
     app.run(move |app_handle, event| {
-        if let RunEvent::ExitRequested { .. } = event {
-            if !shutdown_done.swap(true, Ordering::SeqCst) {
-                let state = app_handle.state::<AppState>();
-                let mgr = Arc::clone(&state.manager);
-                let _ = tauri::async_runtime::block_on(async move {
-                    if let Ok(rt) = mgr.status().await {
-                        if rt.state.is_active() {
-                            let _ = mgr.stop().await;
-                        }
-                    }
-                });
-            }
+        if let RunEvent::ExitRequested { .. } = event
+            && !shutdown_done.swap(true, Ordering::SeqCst)
+        {
+            let state = app_handle.state::<AppState>();
+            let mgr = Arc::clone(&state.manager);
+            tauri::async_runtime::block_on(async move {
+                if let Ok(rt) = mgr.status().await
+                    && rt.state.is_active()
+                {
+                    let _ = mgr.stop().await;
+                }
+            });
         }
     });
 }

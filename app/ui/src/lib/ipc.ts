@@ -5,6 +5,7 @@ import type {
   DownloadProgress,
   FileEntry,
   HealthSnapshot,
+  HostMetrics,
   ImageTier,
   MirrorProbe,
   PortForwardRule,
@@ -77,8 +78,41 @@ let mockRuntime: RuntimeState = {
   rdp_port: 13389,
   ssh_port: 2222,
   qmp_port: 14444,
+  qemu_pid: 4812,
   error_message: null,
 };
+
+// Windows host comparison mock: "OS & other apps" baseline drifts slightly, QEMU share
+// tracks the guest's CPU/RAM while Running and drops to zero when Stopped.
+const MOCK_HOST_CORES = 16;
+const MOCK_HOST_RAM_MB = 32_768;
+let mockHostOverride: Partial<HostMetrics> | null = null;
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+function buildMockHostMetrics(): HostMetrics {
+  const running = mockRuntime.state === 'Running';
+  const otherCpu = 18 + Math.random() * 8;
+  const otherRamMb = Math.round(10_400 + Math.random() * 400);
+  // Guest CPU% is relative to its vCPUs; scale onto the host's logical cores + emulator overhead.
+  const qemuCpu = running
+    ? Math.min(100, (mockHealth.cpu_percent * mockConfig.vcpus) / MOCK_HOST_CORES + 0.8)
+    : 0;
+  const qemuRamMb = running
+    ? Math.min(mockConfig.memory_mb + 256, mockHealth.ram_used_mb + 380)
+    : 0;
+  const base: HostMetrics = {
+    logical_cores: MOCK_HOST_CORES,
+    cpu_total_percent: round1(Math.min(100, otherCpu + qemuCpu)),
+    qemu_cpu_percent: round1(qemuCpu),
+    ram_total_mb: MOCK_HOST_RAM_MB,
+    ram_used_mb: Math.min(MOCK_HOST_RAM_MB, otherRamMb + qemuRamMb),
+    qemu_ram_mb: qemuRamMb,
+  };
+  return mockHostOverride ? { ...base, ...mockHostOverride } : base;
+}
 
 let mockHealth: HealthSnapshot = {
   ready: true,
@@ -120,7 +154,8 @@ const mockFilesMap: Record<string, FileEntry[]> = {
   ],
 };
 
-export function resetMockState(overrides?: Partial<{ config: Partial<VmConfig>; runtime: Partial<RuntimeState>; health: Partial<HealthSnapshot> }>) {
+export function resetMockState(overrides?: Partial<{ config: Partial<VmConfig>; runtime: Partial<RuntimeState>; health: Partial<HealthSnapshot>; host: Partial<HostMetrics> | null }>) {
+  mockHostOverride = overrides?.host ?? null;
   mockConfig = {
     tier: 'base',
     vcpus: 2,
@@ -163,6 +198,7 @@ export function resetMockState(overrides?: Partial<{ config: Partial<VmConfig>; 
     rdp_port: 13389,
     ssh_port: 2222,
     qmp_port: 14444,
+    qemu_pid: 4812,
     error_message: null,
     ...overrides?.runtime,
   };
@@ -229,8 +265,9 @@ export const ipc = {
     }
     return {
       config: { ...mockConfig, port_forwards: [...mockConfig.port_forwards] },
-      runtime: { ...mockRuntime },
+      runtime: { ...mockRuntime, qemu_pid: mockRuntime.state === 'Running' ? mockRuntime.qemu_pid ?? 4812 : null },
       health: mockRuntime.state === 'Running' ? { ...mockHealth } : null,
+      host: buildMockHostMetrics(),
     };
   },
 
@@ -241,7 +278,7 @@ export const ipc = {
     return [
       { name: 'USTC Mirror (中国科学技术大学)', url: `https://mirrors.ustc.edu.cn/ntscvm/debian13-${tier}.qcow2`, latency_ms: 28, selected: true },
       { name: 'NJU Mirror (南京大学)', url: `https://mirrors.nju.edu.cn/ntscvm/debian13-${tier}.qcow2`, latency_ms: 41, selected: false },
-      { name: 'GitHub Releases (Official)', url: `https://github.com/ntscvm/cage/releases/download/v0.1.0/debian13-${tier}.qcow2`, latency_ms: 196, selected: false },
+      { name: 'GitHub Releases (Official)', url: `https://github.com/ntscvm/cage/releases/download/v0.1.1/debian13-${tier}.qcow2`, latency_ms: 196, selected: false },
     ];
   },
 

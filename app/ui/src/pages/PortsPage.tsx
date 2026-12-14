@@ -1,20 +1,28 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  AlertTriangle,
-  ArrowRight,
-  Plus,
-  Radar,
-  ShieldAlert,
-  Trash2,
-  Zap,
-} from 'lucide-react';
+import { Plus, ShieldAlert, Trash2, X } from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { isValidPort } from '../lib/encoding';
 import { ipc, makePresetRule } from '../lib/ipc';
 import type { AppSnapshot, DetectedPort, Protocol } from '../lib/types';
 
 interface PortsPageProps {
   snapshot: AppSnapshot;
   onRefresh: () => Promise<void>;
+}
+
+const PRESETS: readonly ['http' | 'https' | 'ssh' | 'netcat', string][] = [
+  ['http', 'HTTP 8080→80'],
+  ['https', 'HTTPS 8443→443'],
+  ['ssh', 'SSH 2222→22'],
+  ['netcat', 'Netcat 9000→9000'],
+];
+
+function parseStrictPort(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return isValidPort(num) ? num : null;
 }
 
 export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => {
@@ -25,52 +33,94 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
   const [name, setName] = useState('');
   const [protocol, setProtocol] = useState<Protocol>('tcp');
   const [bindAddr, setBindAddr] = useState<'127.0.0.1' | '0.0.0.0'>('127.0.0.1');
-  const [hostPort, setHostPort] = useState(8080);
-  const [guestPort, setGuestPort] = useState(80);
+  const [hostPortStr, setHostPortStr] = useState('8080');
+  const [guestPortStr, setGuestPortStr] = useState('80');
+  const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const nameId = useId();
+  const protoId = useId();
+  const bindId = useId();
+  const hostPortId = useId();
+  const guestPortId = useId();
+
   const rules = snapshot.config.port_forwards;
-  const listening = snapshot.health?.listening_ports ?? [];
+  const running = snapshot.runtime.state === 'Running';
+  const listening = snapshot.health?.listening_ports;
 
-  // Auto-discovered guest listening ports that aren't mapped yet
-  const unmappedPorts = listening.filter(
-    (lp) => !rules.some((r) => r.protocol === lp.protocol && r.guest_port === lp.port)
+  const unmappedPorts = useMemo(() => {
+    if (!running || !listening) return [];
+    return listening.filter(
+      (lp) => !rules.some((r) => r.protocol === lp.protocol && r.guest_port === lp.port)
+    );
+  }, [running, listening, rules]);
+
+  useEffect(() => {
+    if (!modalOpen || lanConfirmOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        setModalOpen(false);
+        setFormError(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [modalOpen, lanConfirmOpen, busy]);
+
+  const commitRule = useCallback(
+    async (confirmLan: boolean) => {
+      const hostPort = parseStrictPort(hostPortStr);
+      const guestPort = parseStrictPort(guestPortStr);
+      if (hostPort === null || guestPort === null) {
+        setFormError(t('ports.invalidPort'));
+        setLanConfirmOpen(false);
+        return;
+      }
+
+      setBusy(true);
+      setError(null);
+      setFormError(null);
+      try {
+        await ipc.addPortForward(
+          {
+            name: name.trim() || `${protocol.toUpperCase()} ${hostPort}->${guestPort}`,
+            protocol,
+            bind_addr: bindAddr,
+            host_port: hostPort,
+            guest_port: guestPort,
+            auto_detected: false,
+            enabled: true,
+          },
+          confirmLan
+        );
+        await onRefresh();
+        setModalOpen(false);
+        setLanConfirmOpen(false);
+        setName('');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [bindAddr, guestPortStr, hostPortStr, name, onRefresh, protocol, t]
   );
-
-  const commitRule = async (confirmLan: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await ipc.addPortForward(
-        {
-          name: name.trim() || `${protocol.toUpperCase()} ${hostPort}->${guestPort}`,
-          protocol,
-          bind_addr: bindAddr,
-          host_port: hostPort,
-          guest_port: guestPort,
-          auto_detected: false,
-          enabled: true,
-        },
-        confirmLan
-      );
-      await onRefresh();
-      setModalOpen(false);
-      setLanConfirmOpen(false);
-      setName('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleSubmitForm = (e: React.FormEvent) => {
     e.preventDefault();
+    const hostPort = parseStrictPort(hostPortStr);
+    const guestPort = parseStrictPort(guestPortStr);
+    if (hostPort === null || guestPort === null) {
+      setFormError(t('ports.invalidPort'));
+      return;
+    }
+    setFormError(null);
     if (bindAddr === '0.0.0.0') {
       setLanConfirmOpen(true);
     } else {
-      commitRule(false);
+      void commitRule(false);
     }
   };
 
@@ -122,45 +172,42 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
   };
 
   return (
-    <div className="space-y-5 pb-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="section-gap">
+      <div className="page-header">
         <div>
-          <h1 className="text-xl font-bold text-slate-100">{t('ports.title')}</h1>
-          <p className="mt-0.5 text-xs text-slate-400">{t('ports.subtitle')}</p>
+          <h1 className="page-title">{t('ports.title')}</h1>
+          <p className="page-subtitle">{t('ports.subtitle')}</p>
         </div>
         <button
           type="button"
-          onClick={() => setModalOpen(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+          className="btn btn-primary"
+          onClick={() => {
+            setFormError(null);
+            setModalOpen(true);
+          }}
         >
-          <Plus className="h-4 w-4" />
+          <Plus size={14} />
           {t('ports.addRule')}
         </button>
       </div>
 
-      {/* Auto-Discovered Guest Listening Ports Banner */}
+      {/* Auto-Discovered Unmapped Guest Listening Ports */}
       {unmappedPorts.length > 0 && (
-        <section className="rounded-xl border border-amber-500/40 bg-amber-950/25 p-4">
-          <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-amber-200">
-            <Radar className="h-4 w-4 text-amber-400" />
-            {t('ports.discoveredTitle')}
-          </div>
-          <p className="mb-3 text-xs text-amber-100/80">{t('ports.discoveredDesc')}</p>
-          <div className="flex flex-wrap gap-2">
+        <section className="card card-compact">
+          <div className="section-label">{t('ports.discoveredTitle')}</div>
+          <p className="section-desc">{t('ports.discoveredDesc')}</p>
+          <div className="chip-wrap">
             {unmappedPorts.map((p) => (
-              <div
-                key={`${p.protocol}-${p.port}`}
-                className="flex items-center gap-3 rounded-lg border border-amber-500/30 bg-slate-950/90 px-3 py-2 text-xs"
-              >
-                <span className="font-mono-code text-slate-200">
-                  <span className="mr-1 uppercase text-amber-400">{p.protocol}</span>:{p.port}{' '}
-                  <span className="text-slate-400">({p.process_name})</span>
+              <div key={`${p.protocol}-${p.port}`} className="port-chip mono">
+                <span className="proto">{p.protocol}</span>
+                <span>
+                  :{p.port} ({p.process_name})
                 </span>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => handleMapDiscovered(p)}
-                  className="rounded-md bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+                  className="btn btn-xs btn-primary"
                 >
                   {t('ports.mapNow')}
                 </button>
@@ -171,25 +218,17 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
       )}
 
       {/* Quick Presets */}
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-400">
-          <Zap className="h-3.5 w-3.5 text-cyan-400" />
+      <div className="btn-group">
+        <span className="text-muted" style={{ fontSize: 12 }}>
           {t('ports.presets')}:
         </span>
-        {(
-          [
-            ['http', 'HTTP 8080→80'],
-            ['https', 'HTTPS 8443→443'],
-            ['ssh', 'SSH 2222→22'],
-            ['netcat', 'Netcat 9000→9000'],
-          ] as const
-        ).map(([key, label]) => (
+        {PRESETS.map(([key, label]) => (
           <button
             key={key}
             type="button"
             disabled={busy}
             onClick={() => handleQuickPreset(key)}
-            className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-mono-code text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200"
+            className="btn btn-sm mono"
           >
             + {label}
           </button>
@@ -197,68 +236,73 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
       </div>
 
       {error && (
-        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
-          {error}
+        <div className="notice-banner error" role="alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setError(null)}
+            aria-label={t('app.dismiss')}
+          >
+            <X size={13} />
+          </button>
         </div>
       )}
 
-      {/* Live QMP Rule Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 bg-slate-950/90 text-slate-400">
+      {/* Live QMP Rule Table + Mobile Stacked Cards */}
+      <div className="card table-card">
+        <table className="clean-table responsive">
+          <thead>
             <tr>
-              <th className="px-4 py-3">{t('ports.tableName')}</th>
-              <th className="px-4 py-3">{t('ports.tableProto')}</th>
-              <th className="px-4 py-3">{t('ports.tableBind')}</th>
-              <th className="px-4 py-3">{t('ports.tableHostPort')}</th>
-              <th className="px-4 py-3" />
-              <th className="px-4 py-3">{t('ports.tableGuestPort')}</th>
-              <th className="px-4 py-3 text-right">{t('ports.tableActions')}</th>
+              <th>{t('ports.tableName')}</th>
+              <th>{t('ports.tableProto')}</th>
+              <th>{t('ports.tableBind')}</th>
+              <th>{t('ports.tableHostPort')}</th>
+              <th>{t('ports.tableGuestPort')}</th>
+              <th style={{ textAlign: 'right' }}>{t('ports.tableActions')}</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/80">
+          <tbody>
             {rules.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                <td
+                  colSpan={6}
+                  className="text-muted"
+                  style={{ textAlign: 'center', padding: 32 }}
+                >
                   {t('ports.empty')}
                 </td>
               </tr>
             ) : (
               rules.map((rule) => (
-                <tr key={rule.id} className="hover:bg-slate-800/30">
-                  <td className="px-4 py-3 font-medium text-slate-200">{rule.name}</td>
-                  <td className="px-4 py-3">
-                    <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono-code text-[11px] uppercase text-cyan-300">
-                      {rule.protocol}
-                    </span>
+                <tr key={rule.id}>
+                  <td style={{ fontWeight: 500 }}>{rule.name}</td>
+                  <td className="mono" style={{ textTransform: 'uppercase' }}>
+                    {rule.protocol}
                   </td>
-                  <td className="px-4 py-3 font-mono-code">
-                    <span
-                      className={
-                        rule.bind_addr === '0.0.0.0'
-                          ? 'inline-flex items-center gap-1 text-amber-300'
-                          : 'text-slate-300'
-                      }
-                    >
-                      {rule.bind_addr === '0.0.0.0' && <ShieldAlert className="h-3.5 w-3.5" />}
+                  <td
+                    className="mono"
+                    style={
+                      rule.bind_addr === '0.0.0.0'
+                        ? { color: 'var(--status-warn-text)' }
+                        : undefined
+                    }
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      {rule.bind_addr === '0.0.0.0' && <ShieldAlert size={13} />}
                       {rule.bind_addr}
                     </span>
                   </td>
-                  <td className="px-4 py-3 font-mono-code text-slate-100">:{rule.host_port}</td>
-                  <td className="px-2 py-3 text-cyan-400">
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </td>
-                  <td className="px-4 py-3 font-mono-code text-emerald-300">
-                    10.0.2.15:{rule.guest_port}
-                  </td>
-                  <td className="px-4 py-3 text-right">
+                  <td className="mono">:{rule.host_port}</td>
+                  <td className="mono">10.0.2.15:{rule.guest_port}</td>
+                  <td style={{ textAlign: 'right' }}>
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => handleRemove(rule.id)}
-                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                      className="btn btn-sm btn-danger-outline"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      <Trash2 size={12} />
                       {t('ports.remove')}
                     </button>
                   </td>
@@ -267,6 +311,37 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
             )}
           </tbody>
         </table>
+
+        <div className="mobile-cards-list">
+          {rules.length === 0 ? (
+            <div className="text-muted" style={{ textAlign: 'center', padding: 20 }}>
+              {t('ports.empty')}
+            </div>
+          ) : (
+            rules.map((rule) => (
+              <div key={rule.id} className="flow-row stacked">
+                <div className="row-between">
+                  <strong>{rule.name}</strong>
+                  <span className="tag-subtle mono">{rule.protocol.toUpperCase()}</span>
+                </div>
+                <div className="mono text-secondary">
+                  {rule.bind_addr}:{rule.host_port} → 10.0.2.15:{rule.guest_port}
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleRemove(rule.id)}
+                    className="btn btn-sm btn-danger-outline"
+                  >
+                    <Trash2 size={12} />
+                    {t('ports.remove')}
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </div>
 
       {/* Add Rule Modal */}
@@ -274,130 +349,149 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+          aria-labelledby="add-port-modal-title"
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busy) {
+              setModalOpen(false);
+              setFormError(null);
+            }
+          }}
         >
-          <form
-            onSubmit={handleSubmitForm}
-            className="w-full max-w-md space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl"
-          >
-            <h2 className="text-base font-bold text-slate-100">{t('ports.modalTitle')}</h2>
+          <form onSubmit={handleSubmitForm} noValidate className="modal-panel">
+            <h2 id="add-port-modal-title" className="modal-title" style={{ marginBottom: 16 }}>
+              {t('ports.modalTitle')}
+            </h2>
 
-            <div>
-              <label className="mb-1 block text-xs text-slate-400">{t('ports.ruleName')}</label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Nginx Lab"
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
-                <label className="mb-1 block text-xs text-slate-400">{t('ports.ruleProto')}</label>
-                <select
-                  value={protocol}
-                  onChange={(e) => setProtocol(e.target.value as Protocol)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
-                >
-                  <option value="tcp">TCP</option>
-                  <option value="udp">UDP</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs text-slate-400">{t('ports.ruleBind')}</label>
-                <select
-                  aria-label={t('ports.ruleBind')}
-                  value={bindAddr}
-                  onChange={(e) => setBindAddr(e.target.value as '127.0.0.1' | '0.0.0.0')}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
-                >
-                  <option value="127.0.0.1">{t('ports.bindLocal')}</option>
-                  <option value="0.0.0.0">{t('ports.bindLan')}</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs text-slate-400">{t('ports.hostPort')}</label>
+                <label htmlFor={nameId} className="field-label">
+                  {t('ports.ruleName')}
+                </label>
                 <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={hostPort}
-                  onChange={(e) => setHostPort(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono-code text-slate-100"
+                  id={nameId}
+                  type="text"
+                  className="field-input"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Nginx Lab"
                 />
               </div>
-              <div>
-                <label className="mb-1 block text-xs text-slate-400">{t('ports.guestPort')}</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={guestPort}
-                  onChange={(e) => setGuestPort(Number(e.target.value))}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono-code text-slate-100"
-                />
-              </div>
-            </div>
 
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs text-slate-300 hover:bg-slate-800"
-              >
-                {t('ports.cancel')}
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
-              >
-                {t('ports.confirmAdd')}
-              </button>
+              <div className="two-col" style={{ gap: 12 }}>
+                <div>
+                  <label htmlFor={protoId} className="field-label">
+                    {t('ports.ruleProto')}
+                  </label>
+                  <select
+                    id={protoId}
+                    className="field-select"
+                    value={protocol}
+                    onChange={(e) => setProtocol(e.target.value as Protocol)}
+                  >
+                    <option value="tcp">TCP</option>
+                    <option value="udp">UDP</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor={bindId} className="field-label">
+                    {t('ports.ruleBind')}
+                  </label>
+                  <select
+                    id={bindId}
+                    aria-label={t('ports.ruleBind')}
+                    className="field-select"
+                    value={bindAddr}
+                    onChange={(e) => setBindAddr(e.target.value as '127.0.0.1' | '0.0.0.0')}
+                  >
+                    <option value="127.0.0.1">{t('ports.bindLocal')}</option>
+                    <option value="0.0.0.0">{t('ports.bindLan')}</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="two-col" style={{ gap: 12 }}>
+                <div>
+                  <label htmlFor={hostPortId} className="field-label">
+                    {t('ports.hostPort')}
+                  </label>
+                  <input
+                    id={hostPortId}
+                    type="number"
+                    min={1}
+                    max={65535}
+                    step={1}
+                    className="field-input mono"
+                    aria-invalid={parseStrictPort(hostPortStr) === null}
+                    value={hostPortStr}
+                    onChange={(e) => {
+                      setHostPortStr(e.target.value);
+                      setFormError(null);
+                    }}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor={guestPortId} className="field-label">
+                    {t('ports.guestPort')}
+                  </label>
+                  <input
+                    id={guestPortId}
+                    type="number"
+                    min={1}
+                    max={65535}
+                    step={1}
+                    className="field-input mono"
+                    aria-invalid={parseStrictPort(guestPortStr) === null}
+                    value={guestPortStr}
+                    onChange={(e) => {
+                      setGuestPortStr(e.target.value);
+                      setFormError(null);
+                    }}
+                  />
+                </div>
+              </div>
+
+              {formError && (
+                <div className="field-error" role="alert">
+                  {formError}
+                </div>
+              )}
+
+              <div className="modal-actions" style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => {
+                    setModalOpen(false);
+                    setFormError(null);
+                  }}
+                >
+                  {t('ports.cancel')}
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
+                  {t('ports.confirmAdd')}
+                </button>
+              </div>
             </div>
           </form>
         </div>
       )}
 
-      {/* 0.0.0.0 LAN Exposure Safety Confirmation Modal */}
-      {lanConfirmOpen && (
-        <div
-          role="alertdialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/50 bg-slate-900 p-6 shadow-2xl">
-            <div className="flex items-center gap-2.5 text-amber-300">
-              <AlertTriangle className="h-5 w-5" />
-              <h3 className="text-base font-bold">{t('ports.lanWarnTitle')}</h3>
-            </div>
-            <p className="text-xs leading-relaxed text-slate-300">{t('ports.lanWarnBody')}</p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setLanConfirmOpen(false)}
-                className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs text-slate-300 hover:bg-slate-800"
-              >
-                {t('ports.cancel')}
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => commitRule(true)}
-                className="rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
-              >
-                {t('ports.lanWarnConfirm')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* 0.0.0.0 LAN Exposure Safety Confirmation */}
+      <ConfirmDialog
+        open={lanConfirmOpen}
+        title={t('ports.lanWarnTitle')}
+        description={t('ports.lanWarnBody')}
+        confirmLabel={t('ports.lanWarnConfirm')}
+        cancelLabel={t('ports.cancel')}
+        tone="warn"
+        busy={busy}
+        onConfirm={() => void commitRule(true)}
+        onCancel={() => setLanConfirmOpen(false)}
+      />
     </div>
   );
 };

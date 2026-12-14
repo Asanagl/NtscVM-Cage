@@ -16,6 +16,16 @@ export default defineConfig({
     target: 'esnext',
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ['react', 'react-dom'],
+          i18n: ['i18next', 'react-i18next'],
+          xterm: ['@xterm/xterm', '@xterm/addon-fit'],
+          icons: ['lucide-react'],
+        },
+      },
+    },
   },
   optimizeDeps: {
     esbuildOptions: {

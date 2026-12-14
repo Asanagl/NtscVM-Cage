@@ -7,6 +7,7 @@ pub mod config;
 pub mod doctor;
 pub mod downloader;
 pub mod events;
+pub mod host_metrics;
 pub mod job_object;
 pub mod lock;
 pub mod manager;
@@ -17,6 +18,7 @@ pub mod secrets;
 
 pub use agent_client::AgentClient;
 pub use arch::*;
+pub use host_metrics::HostMetricsSampler;
 pub use job_object::JobObject;
 pub use lock::InstanceLock;
 pub use manager::VmManager;

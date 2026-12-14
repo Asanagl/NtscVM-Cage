@@ -1,18 +1,27 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowUp,
   Download,
   FileCode2,
   Folder,
+  FolderX,
   RefreshCw,
   Upload,
   Waves,
+  X,
 } from 'lucide-react';
+import { useSafeTimeout } from '../hooks/useSafeTimeout';
+import { bytesToBase64 } from '../lib/encoding';
 import { formatBytes, ipc } from '../lib/ipc';
 import type { FileEntry } from '../lib/types';
 
-export const FilesPage: React.FC = () => {
+interface FilesPageProps {
+  running: boolean;
+  onNavigateOverview?: () => void;
+}
+
+export const FilesPage: React.FC<FilesPageProps> = ({ running, onNavigateOverview }) => {
   const { t } = useTranslation();
   const [currentDir, setCurrentDir] = useState('/home/ntsc');
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -21,96 +30,129 @@ export const FilesPage: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const loadDir = async (dir: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await ipc.listFiles(dir);
-      setEntries(list);
-      setCurrentDir(dir);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  };
+  const mountedRef = useRef(true);
+  const { schedule: scheduleToastClear } = useSafeTimeout();
 
   useEffect(() => {
-    loadDir('/home/ntsc');
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
+
+  const showToast = useCallback(
+    (msg: string) => {
+      setToast(msg);
+      scheduleToastClear(() => setToast(null), 5000);
+    },
+    [scheduleToastClear]
+  );
+
+  const loadDir = useCallback(
+    async (dir: string) => {
+      if (!running) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const list = await ipc.listFiles(dir);
+        if (!mountedRef.current) return;
+        setEntries(list);
+        setCurrentDir(dir);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [running]
+  );
+
+  useEffect(() => {
+    if (running) {
+      void loadDir('/home/ntsc');
+    } else {
+      setEntries([]);
+      setError(null);
+      setDragging(false);
+    }
+  }, [running, loadDir]);
 
   const goUp = () => {
     if (currentDir === '/home/ntsc') return;
     const parent = currentDir.split('/').slice(0, -1).join('/') || '/home/ntsc';
-    loadDir(parent.startsWith('/home/ntsc') ? parent : '/home/ntsc');
+    void loadDir(parent.startsWith('/home/ntsc') ? parent : '/home/ntsc');
   };
 
   const uploadBrowserFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+    if (!running || !fileList || fileList.length === 0) return;
     setError(null);
     try {
       for (const file of Array.from(fileList)) {
         const buf = await file.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let binary = '';
-        for (let i = 0; i < bytes.length; i++) {
-          binary += String.fromCharCode(bytes[i]);
-        }
-        const b64 = btoa(binary);
+        const b64 = bytesToBase64(new Uint8Array(buf));
         await ipc.uploadFile(currentDir, file.name, b64);
       }
-      setToast(t('files.uploadSuccess'));
+      if (!mountedRef.current) return;
+      showToast(t('files.uploadSuccess'));
       await loadDir(currentDir);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleDownload = async (entry: FileEntry) => {
+    if (!running) return;
     setError(null);
     try {
       const res = await ipc.downloadFile(entry.path);
-      setToast(`${t('files.downloadSuccess')}: ${res.host_path}`);
+      if (!mountedRef.current) return;
+      showToast(`${t('files.downloadSuccess')}: ${res.host_path}`);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   return (
-    <div className="space-y-4 pb-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="section-gap">
+      <div className="page-header">
         <div>
-          <h1 className="text-xl font-bold text-slate-100">{t('files.title')}</h1>
-          <p className="mt-0.5 text-xs text-slate-400">{t('files.subtitle')}</p>
+          <h1 className="page-title">{t('files.title')}</h1>
+          <p className="page-subtitle">{t('files.subtitle')}</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="btn-group">
           <button
             type="button"
+            className="btn"
             onClick={goUp}
-            disabled={currentDir === '/home/ntsc'}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+            disabled={!running || currentDir === '/home/ntsc'}
           >
-            <ArrowUp className="h-3.5 w-3.5" />
+            <ArrowUp size={13} />
             {t('files.upDir')}
           </button>
 
           <button
             type="button"
-            onClick={() => loadDir(currentDir)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+            className="btn"
+            onClick={() => void loadDir(currentDir)}
+            disabled={!running || loading}
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw size={13} className={loading ? 'animate-spin' : undefined} />
             {t('files.refresh')}
           </button>
 
           <button
             type="button"
+            className="btn btn-primary"
+            disabled={!running}
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
           >
-            <Upload className="h-3.5 w-3.5" />
+            <Upload size={13} />
             {t('files.uploadBtn')}
           </button>
           <input
@@ -119,132 +161,216 @@ export const FilesPage: React.FC = () => {
             multiple
             className="hidden"
             onChange={(e) => {
-              uploadBrowserFiles(e.target.files);
+              void uploadBrowserFiles(e.target.files);
               e.target.value = '';
             }}
           />
         </div>
       </div>
 
-      {/* Breadcrumb + Quick Captures shortcut */}
-      <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/70 px-3.5 py-2 text-xs font-mono-code">
-        <span className="text-cyan-300">{currentDir}</span>
-        <button
-          type="button"
-          onClick={() => loadDir('/home/ntsc/captures')}
-          className="inline-flex items-center gap-1 text-emerald-300 hover:underline"
-        >
-          <Waves className="h-3.5 w-3.5" />
-          /home/ntsc/captures
-        </button>
-      </div>
+      {!running ? (
+        <section className="card empty-state" aria-label={t('files.offlineTitle')}>
+          <div className="empty-state-icon">
+            <FolderX size={20} />
+          </div>
+          <div className="empty-state-title">{t('files.offlineTitle')}</div>
+          <p style={{ margin: 0, maxWidth: 420 }}>{t('files.offlineDesc')}</p>
+          {onNavigateOverview && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ marginTop: 8 }}
+              onClick={onNavigateOverview}
+            >
+              {t('files.goOverview')}
+            </button>
+          )}
+        </section>
+      ) : (
+        <>
+          {/* Breadcrumb + Quick Captures Shortcut */}
+          <div className="card card-compact row-between">
+            <span className="mono" style={{ fontSize: 13 }}>
+              {currentDir}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm mono"
+              onClick={() => void loadDir('/home/ntsc/captures')}
+            >
+              <Waves size={13} />
+              /home/ntsc/captures
+            </button>
+          </div>
 
-      {error && (
-        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3.5 py-2 text-xs text-rose-200">
-          {error}
-        </div>
-      )}
+          {error && (
+            <div className="notice-banner error" role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setError(null)}
+                aria-label={t('app.dismiss')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
 
-      {toast && (
-        <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3.5 py-2 text-xs text-emerald-200">
-          {toast}
-        </div>
-      )}
+          {toast && (
+            <div className="notice-banner ok" role="status">
+              <span>{toast}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setToast(null)}
+                aria-label={t('app.dismiss')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
 
-      {/* Drag & Drop Zone + Explorer Table */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragging(false);
-          uploadBrowserFiles(e.dataTransfer.files);
-        }}
-        className={`rounded-xl border transition ${
-          dragging
-            ? 'border-cyan-400 bg-cyan-950/20'
-            : 'border-slate-800 bg-slate-900/80'
-        }`}
-      >
-        <div className="border-b border-slate-800/80 px-4 py-2 text-center text-[11px] text-slate-400">
-          {t('files.dropHint')}
-        </div>
+          {/* Drag & Drop Zone + Explorer Table / Mobile Stacked Cards */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              void uploadBrowserFiles(e.dataTransfer.files);
+            }}
+            className={`card table-card${dragging ? ' dragging' : ''}`}
+          >
+            <div className="drop-strip">{t('files.dropHint')}</div>
 
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 bg-slate-950/80 text-slate-400">
-            <tr>
-              <th className="px-4 py-2.5">{t('files.name')}</th>
-              <th className="px-4 py-2.5">{t('files.size')}</th>
-              <th className="px-4 py-2.5">{t('files.modified')}</th>
-              <th className="px-4 py-2.5 text-right">{t('files.actions')}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {entries.length === 0 ? (
-              <tr>
-                <td colSpan={4} className="px-4 py-8 text-center text-slate-500">
-                  {t('files.empty')}
-                </td>
-              </tr>
-            ) : (
-              entries.map((entry) => {
-                const isPcap =
-                  entry.name.endsWith('.pcapng') || entry.name.endsWith('.pcap');
-                return (
-                  <tr key={entry.path} className="hover:bg-slate-800/30">
-                    <td className="px-4 py-2.5">
-                      {entry.is_dir ? (
-                        <button
-                          type="button"
-                          onClick={() => loadDir(entry.path)}
-                          className="inline-flex items-center gap-2 font-medium text-cyan-300 hover:underline"
-                        >
-                          <Folder className="h-4 w-4 text-amber-400" />
-                          {entry.name}
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-2 font-mono-code text-slate-200">
-                          {isPcap ? (
-                            <Waves className="h-4 w-4 text-sky-400" />
-                          ) : (
-                            <FileCode2 className="h-4 w-4 text-slate-400" />
-                          )}
-                          {entry.name}
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono-code text-slate-400">
-                      {entry.is_dir ? '—' : formatBytes(entry.size)}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono-code text-slate-400">
-                      {entry.modified}
-                    </td>
-                    <td className="px-4 py-2.5 text-right">
-                      {!entry.is_dir && (
-                        <button
-                          type="button"
-                          onClick={() => handleDownload(entry)}
-                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium ${
-                            isPcap
-                              ? 'bg-sky-500/20 text-sky-200 hover:bg-sky-500/30'
-                              : 'border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
-                          }`}
-                        >
-                          <Download className="h-3 w-3" />
-                          {isPcap ? t('files.downloadPcap') : t('files.download')}
-                        </button>
-                      )}
+            <table className="clean-table responsive">
+              <thead>
+                <tr>
+                  <th>{t('files.name')}</th>
+                  <th>{t('files.size')}</th>
+                  <th>{t('files.modified')}</th>
+                  <th style={{ textAlign: 'right' }}>{t('files.actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={4}
+                      className="text-muted"
+                      style={{ textAlign: 'center', padding: 32 }}
+                    >
+                      {t('files.empty')}
                     </td>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                ) : (
+                  entries.map((entry) => {
+                    const isPcap =
+                      entry.name.endsWith('.pcapng') || entry.name.endsWith('.pcap');
+                    return (
+                      <tr key={entry.path}>
+                        <td>
+                          {entry.is_dir ? (
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => void loadDir(entry.path)}
+                            >
+                              <Folder size={15} />
+                              {entry.name}
+                            </button>
+                          ) : (
+                            <span
+                              className="mono"
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
+                            >
+                              {isPcap ? (
+                                <Waves size={14} style={{ color: 'var(--accent-cyan)' }} />
+                              ) : (
+                                <FileCode2 size={14} style={{ color: 'var(--text-muted)' }} />
+                              )}
+                              {entry.name}
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono text-secondary">
+                          {entry.is_dir ? '—' : formatBytes(entry.size)}
+                        </td>
+                        <td className="mono text-muted">{entry.modified}</td>
+                        <td style={{ textAlign: 'right' }}>
+                          {!entry.is_dir && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void handleDownload(entry)}
+                            >
+                              <Download size={12} />
+                              {isPcap ? t('files.downloadPcap') : t('files.download')}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+
+            <div className="mobile-cards-list">
+              {entries.length === 0 ? (
+                <div className="text-muted" style={{ textAlign: 'center', padding: 20 }}>
+                  {t('files.empty')}
+                </div>
+              ) : (
+                entries.map((entry) => {
+                  const isPcap =
+                    entry.name.endsWith('.pcapng') || entry.name.endsWith('.pcap');
+                  return (
+                    <div key={entry.path} className="flow-row stacked">
+                      <div className="row-between">
+                        {entry.is_dir ? (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => void loadDir(entry.path)}
+                          >
+                            <Folder size={14} />
+                            {entry.name}
+                          </button>
+                        ) : (
+                          <span className="mono" style={{ fontWeight: 500 }}>
+                            {entry.name}
+                          </span>
+                        )}
+                        <span className="mono text-muted">
+                          {entry.is_dir ? 'DIR' : formatBytes(entry.size)}
+                        </span>
+                      </div>
+                      {!entry.is_dir && (
+                        <div className="row-between">
+                          <span className="mono text-muted">{entry.modified}</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void handleDownload(entry)}
+                          >
+                            <Download size={12} />
+                            {isPcap ? t('files.downloadPcap') : t('files.download')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };

@@ -15,19 +15,20 @@ interface XtermPaneProps {
   onStatusChange?: (connected: boolean) => void;
 }
 
-export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
-  ({ wsUrl, active, onStatusChange }, ref) => {
+export const XtermPane = React.memo(
+  React.forwardRef<XtermPaneHandle, XtermPaneProps>(({ wsUrl, active, onStatusChange }, ref) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const termRef = useRef<Terminal | null>(null);
     const fitRef = useRef<FitAddon | null>(null);
     const wsRef = useRef<WebSocket | null>(null);
+    const statusCbRef = useRef(onStatusChange);
+    statusCbRef.current = onStatusChange;
     const [reconnectTick, setReconnectTick] = useState(0);
 
     const writeToSession = (data: string) => {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(data);
       } else if (termRef.current && !isTauriRuntime()) {
-        // Standalone mock preview echo
         termRef.current.write(data.replace(/\r?\n/g, '\r\n'));
         if (data.endsWith('\n') || data.endsWith('\r')) {
           termRef.current.write('\r\n\x1b[32mntsc@ntscvm-cage\x1b[0m:\x1b[36m~\x1b[0m$ ');
@@ -50,15 +51,22 @@ export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
       const term = new Terminal({
         cursorBlink: true,
         fontSize: 13.5,
-        fontFamily: '"JetBrains Mono", "Cascadia Code", Consolas, monospace',
+        lineHeight: 1.45,
+        fontFamily: 'ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace',
         theme: {
-          background: '#020617',
-          foreground: '#e2e8f0',
-          cursor: '#22d3ee',
-          selectionBackground: '#0e7490',
+          background: '#111113',
+          foreground: '#e4e4e7',
+          cursor: '#fafafa',
+          cursorAccent: '#111113',
+          selectionBackground: 'rgba(96, 165, 250, 0.3)',
+          black: '#18181b',
+          red: '#f87171',
           green: '#34d399',
-          cyan: '#22d3ee',
+          yellow: '#fbbf24',
           blue: '#60a5fa',
+          magenta: '#a78bfa',
+          cyan: '#22d3ee',
+          white: '#e4e4e7',
         },
       });
       const fitAddon = new FitAddon();
@@ -68,7 +76,7 @@ export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
         term.open(container);
         fitAddon.fit();
       } catch {
-        // jsdom doesn't implement full canvas metrics
+        // jsdom does not implement canvas metrics
       }
 
       termRef.current = term;
@@ -110,16 +118,15 @@ export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
       wsRef.current = null;
 
       if (!wsUrl) {
-        onStatusChange?.(false);
+        statusCbRef.current?.(false);
         return;
       }
 
       if (!isTauriRuntime()) {
-        // Preview mock terminal banner when running standalone Vite
-        term.writeln('\x1b[36mNtscVM-Cage Debian 13 (Trixie) — Mock Preview PTY\x1b[0m');
+        term.writeln('\x1b[36mNtscVM-Cage Debian 13 (Trixie) — Preview PTY\x1b[0m');
         term.writeln('eth0: 10.0.2.15/24  gw: 10.0.2.2  dns: 10.0.2.3');
         term.write('\x1b[32mntsc@ntscvm-cage\x1b[0m:\x1b[36m~\x1b[0m$ ');
-        onStatusChange?.(true);
+        statusCbRef.current?.(true);
         return;
       }
 
@@ -128,7 +135,7 @@ export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
       wsRef.current = ws;
 
       ws.onopen = () => {
-        onStatusChange?.(true);
+        statusCbRef.current?.(true);
         ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
       };
       ws.onmessage = (evt) => {
@@ -139,10 +146,10 @@ export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
         }
       };
       ws.onerror = () => {
-        onStatusChange?.(false);
+        statusCbRef.current?.(false);
       };
       ws.onclose = () => {
-        onStatusChange?.(false);
+        statusCbRef.current?.(false);
         term.writeln('\r\n\x1b[33m[PTY disconnected — click Reconnect to resume]\x1b[0m');
       };
 
@@ -169,10 +176,11 @@ export const XtermPane = React.forwardRef<XtermPaneHandle, XtermPaneProps>(
     return (
       <div
         ref={containerRef}
-        className={`h-full w-full bg-slate-950 p-2 ${active ? 'block' : 'hidden'}`}
+        className="xterm-host"
+        style={{ display: active ? 'block' : 'none' }}
       />
     );
-  }
+  })
 );
 
 XtermPane.displayName = 'XtermPane';

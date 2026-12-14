@@ -1,20 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  AlertTriangle,
   Check,
-  CheckCircle2,
   Copy,
-  Cpu,
   Download,
   FolderInput,
-  HardDrive,
-  Monitor,
   RefreshCw,
   ShieldCheck,
-  Terminal as TerminalIcon,
-  XCircle,
 } from 'lucide-react';
+import { useSafeTimeout } from '../hooks/useSafeTimeout';
 import { formatBytes, ipc } from '../lib/ipc';
 import type { DoctorReport, DownloadProgress, ImageTier, MirrorProbe } from '../lib/types';
 
@@ -39,22 +33,38 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
   const [showImport, setShowImport] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const runDoctor = async () => {
+  const mountedRef = useRef(true);
+  const { schedule: scheduleCopyReset } = useSafeTimeout();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runDoctor = useCallback(async () => {
     setLoadingDoctor(true);
     setErrorMsg(null);
     try {
       const report = await ipc.runDoctor();
-      setDoctor(report);
+      if (mountedRef.current) {
+        setDoctor(report);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingDoctor(false);
+      if (mountedRef.current) {
+        setLoadingDoctor(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
-    runDoctor();
-  }, []);
+    void runDoctor();
+  }, [runDoctor]);
 
   const handleSelectTier = (nextTier: ImageTier) => {
     setTier(nextTier);
@@ -72,10 +82,10 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
     try {
       await navigator.clipboard?.writeText(doctor.dism_command);
     } catch {
-      // ignore
+      // ignore clipboard errors in headless environments
     }
     setCopiedDism(true);
-    setTimeout(() => setCopiedDism(false), 1800);
+    scheduleCopyReset(() => setCopiedDism(false), 1800);
   };
 
   const handleStartDownload = async () => {
@@ -84,12 +94,19 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
     try {
       await ipc.updateResources(vcpus, memoryMb);
       const probed = await ipc.probeMirrors(tier);
+      if (!mountedRef.current) return;
       setMirrors(probed);
-      await ipc.downloadImage(tier, (p) => setProgress(p));
+      await ipc.downloadImage(tier, (p) => {
+        if (mountedRef.current) setProgress(p);
+      });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -100,6 +117,7 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
     try {
       await ipc.updateResources(vcpus, memoryMb);
       const res = await ipc.importLocalImage(tier, importPath.trim());
+      if (!mountedRef.current) return;
       setProgress({
         tier,
         mirror_name: 'Local Offline .qcow2',
@@ -111,9 +129,13 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
       });
       setShowImport(false);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -123,134 +145,107 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
       : 0;
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 pb-8">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="section-gap">
+      <div className="page-header">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-100">
-            {t('wizard.title')}
-          </h1>
-          <p className="mt-1 text-sm text-slate-400">{t('wizard.subtitle')}</p>
+          <h1 className="page-title">{t('wizard.title')}</h1>
+          <p className="page-subtitle">{t('wizard.subtitle')}</p>
         </div>
-        <button
-          type="button"
-          onClick={onComplete}
-          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
-        >
-          {t('wizard.skipToOverview')}
+        <button type="button" className="btn" onClick={onComplete}>
+          {t('wizard.skipToOverview')} →
         </button>
       </div>
 
       {/* Step 1: Doctor Checklist */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-sm font-semibold uppercase tracking-wider text-cyan-400">
+      <section className="card">
+        <div className="row-between" style={{ marginBottom: 16 }}>
+          <h2 className="section-label" style={{ margin: 0 }}>
             {t('wizard.stepDoctor')}
           </h2>
           <button
             type="button"
-            onClick={runDoctor}
+            className="btn btn-sm"
+            onClick={() => void runDoctor()}
             disabled={loadingDoctor}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1 text-xs text-slate-300 hover:bg-slate-800"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingDoctor ? 'animate-spin' : ''}`} />
+            <RefreshCw size={13} className={loadingDoctor ? 'animate-spin' : undefined} />
             {t('wizard.recheck')}
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-          {doctor?.checks.map((chk) => (
-            <div
-              key={chk.id}
-              className="flex items-start gap-3 rounded-lg border border-slate-800 bg-slate-950/80 p-3"
-            >
-              {chk.status === 'pass' ? (
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-              ) : chk.status === 'warn' ? (
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-              ) : (
-                <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-200">{chk.name}</span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                      chk.status === 'pass'
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : chk.status === 'warn'
-                        ? 'bg-amber-500/15 text-amber-300'
-                        : 'bg-rose-500/15 text-rose-300'
-                    }`}
-                  >
-                    {chk.status === 'pass'
-                      ? t('wizard.checkPass')
-                      : chk.status === 'warn'
-                      ? t('wizard.checkWarn')
-                      : t('wizard.checkFail')}
-                  </span>
+        <div className="two-col" style={{ gap: 10 }}>
+          {doctor?.checks.map((chk) => {
+            const dotClass =
+              chk.status === 'pass' ? 'running' : chk.status === 'warn' ? 'busy' : 'error';
+            const tagClass =
+              chk.status === 'pass' ? 'tag-ok' : chk.status === 'warn' ? 'tag-warn' : 'tag-err';
+            const tagLabel =
+              chk.status === 'pass'
+                ? t('wizard.checkPass')
+                : chk.status === 'warn'
+                ? t('wizard.checkWarn')
+                : t('wizard.checkFail');
+
+            return (
+              <div
+                key={chk.id}
+                className="flow-row"
+                style={{ justifyContent: 'flex-start', alignItems: 'flex-start', gap: 10 }}
+              >
+                <span className={`status-dot ${dotClass}`} style={{ marginTop: 6 }} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className="row-between" style={{ gap: 6 }}>
+                    <span style={{ fontWeight: 600 }}>{chk.name}</span>
+                    <span className={`tag-subtle ${tagClass}`} style={{ fontSize: 10 }}>
+                      {tagLabel}
+                    </span>
+                  </div>
+                  <div className="text-secondary" style={{ marginTop: 2 }}>
+                    {chk.message}
+                  </div>
                 </div>
-                <p className="mt-0.5 text-xs text-slate-400">{chk.message}</p>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
-        {/* WHPX DISM command & TCG fallback banner */}
+        {/* WHPX DISM Command & TCG Fallback Banner */}
         {doctor && !doctor.whpx_available && (
-          <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-950/30 p-4">
-            <div className="flex items-start gap-3">
-              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
-              <div className="flex-1 space-y-2">
-                <div className="text-sm font-semibold text-amber-200">
-                  {t('wizard.dismTitle')}
-                </div>
-                <p className="text-xs text-amber-100/80">{t('wizard.dismDesc')}</p>
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-slate-950 p-2.5">
-                  <code className="flex-1 break-all text-xs font-mono-code text-cyan-300">
-                    {doctor.dism_command}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={handleCopyDism}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/30"
-                  >
-                    {copiedDism ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copiedDism ? t('wizard.copied') : t('wizard.copyDism')}
-                  </button>
-                </div>
-                <p className="text-xs text-amber-300">{t('wizard.tcgWarning')}</p>
-              </div>
+          <div
+            className="notice-banner warn"
+            style={{ marginTop: 14, flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+          >
+            <div style={{ fontWeight: 600 }}>{t('wizard.dismTitle')}</div>
+            <div style={{ fontSize: 12 }}>{t('wizard.dismDesc')}</div>
+            <div className="row-between" style={{ gap: 8 }}>
+              <code className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                {doctor.dism_command}
+              </code>
+              <button type="button" className="btn btn-sm" onClick={() => void handleCopyDism()}>
+                {copiedDism ? <Check size={12} /> : <Copy size={12} />}
+                {copiedDism ? t('wizard.copied') : t('wizard.copyDism')}
+              </button>
             </div>
+            <div style={{ fontSize: 12 }}>{t('wizard.tcgWarning')}</div>
           </div>
         )}
       </section>
 
       {/* Step 2: Tier & CPU/RAM Sliders */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-cyan-400">
-          {t('wizard.stepTier')}
-        </h2>
+      <section className="card">
+        <h2 className="section-label">{t('wizard.stepTier')}</h2>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="two-col" style={{ marginBottom: 18 }}>
           <button
             type="button"
             onClick={() => handleSelectTier('base')}
-            className={`rounded-xl border p-4 text-left transition ${
-              tier === 'base'
-                ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
-                : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
-            }`}
+            className={`tier-card${tier === 'base' ? ' selected' : ''}`}
           >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <TerminalIcon className="h-5 w-5 text-cyan-400" />
-                <span className="font-semibold text-slate-100">{t('wizard.tierBaseTitle')}</span>
-              </div>
-              <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-mono-code text-cyan-300">
-                {t('wizard.tierBaseSize')}
-              </span>
+            <div className="row-between">
+              <strong>{t('wizard.tierBaseTitle')}</strong>
+              <span className="tag-subtle mono">{t('wizard.tierBaseSize')}</span>
             </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+            <p className="text-secondary" style={{ margin: '8px 0 0', fontSize: 12, lineHeight: 1.55 }}>
               {t('wizard.tierBaseDesc')}
             </p>
           </button>
@@ -258,37 +253,23 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
           <button
             type="button"
             onClick={() => handleSelectTier('desktop')}
-            className={`rounded-xl border p-4 text-left transition ${
-              tier === 'desktop'
-                ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
-                : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
-            }`}
+            className={`tier-card${tier === 'desktop' ? ' selected' : ''}`}
           >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Monitor className="h-5 w-5 text-emerald-400" />
-                <span className="font-semibold text-slate-100">
-                  {t('wizard.tierDesktopTitle')}
-                </span>
-              </div>
-              <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-mono-code text-emerald-300">
-                {t('wizard.tierDesktopSize')}
-              </span>
+            <div className="row-between">
+              <strong>{t('wizard.tierDesktopTitle')}</strong>
+              <span className="tag-subtle mono">{t('wizard.tierDesktopSize')}</span>
             </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+            <p className="text-secondary" style={{ margin: '8px 0 0', fontSize: 12, lineHeight: 1.55 }}>
               {t('wizard.tierDesktopDesc')}
             </p>
           </button>
         </div>
 
-        <div className="mt-5 grid grid-cols-1 gap-6 md:grid-cols-2">
+        <div className="two-col">
           <div>
-            <div className="mb-1.5 flex items-center justify-between text-xs">
-              <span className="flex items-center gap-1.5 text-slate-300">
-                <Cpu className="h-3.5 w-3.5 text-cyan-400" />
-                {t('wizard.vcpuLabel')}
-              </span>
-              <span className="font-mono-code font-semibold text-cyan-300">{vcpus} vCPU</span>
+            <div className="range-head">
+              <span>{t('wizard.vcpuLabel')}</span>
+              <span className="mono">{vcpus} vCPU</span>
             </div>
             <input
               type="range"
@@ -298,19 +279,13 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
               value={vcpus}
               onChange={(e) => setVcpus(Number(e.target.value))}
               aria-label={t('wizard.vcpuLabel')}
-              className="w-full accent-cyan-400"
             />
           </div>
 
           <div>
-            <div className="mb-1.5 flex items-center justify-between text-xs">
-              <span className="flex items-center gap-1.5 text-slate-300">
-                <HardDrive className="h-3.5 w-3.5 text-emerald-400" />
-                {t('wizard.ramLabel')}
-              </span>
-              <span className="font-mono-code font-semibold text-emerald-300">
-                {memoryMb} MiB
-              </span>
+            <div className="range-head">
+              <span>{t('wizard.ramLabel')}</span>
+              <span className="mono">{memoryMb} MiB</span>
             </div>
             <input
               type="range"
@@ -320,53 +295,52 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
               value={memoryMb}
               onChange={(e) => setMemoryMb(Number(e.target.value))}
               aria-label={t('wizard.ramLabel')}
-              className="w-full accent-emerald-400"
             />
           </div>
         </div>
       </section>
 
       {/* Step 3: Multi-Mirror Race, Download, SHA-256 & Local Import */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-5">
-        <h2 className="mb-4 text-sm font-semibold uppercase tracking-wider text-cyan-400">
-          {t('wizard.stepDownload')}
-        </h2>
+      <section className="card">
+        <h2 className="section-label">{t('wizard.stepDownload')}</h2>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="btn-group">
           <button
             type="button"
+            className="btn btn-primary"
             disabled={busy || Boolean(doctor && !doctor.passed)}
-            onClick={handleStartDownload}
-            className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
+            onClick={() => void handleStartDownload()}
           >
-            <Download className="h-4 w-4" />
+            <Download size={14} />
             {t('wizard.startDownload')}
           </button>
 
           <button
             type="button"
+            className="btn"
             disabled={busy}
             onClick={() => setShowImport((v) => !v)}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
           >
-            <FolderInput className="h-4 w-4 text-amber-400" />
+            <FolderInput size={14} />
             {t('wizard.importLocal')}
           </button>
         </div>
 
         {showImport && (
-          <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 p-3">
+          <div style={{ marginTop: 14, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             <input
               type="text"
+              className="field-input mono"
+              style={{ flex: 1, minWidth: 200 }}
               value={importPath}
               onChange={(e) => setImportPath(e.target.value)}
-              placeholder="D:\images\debian13-base-v0.1.0.qcow2"
-              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-mono-code text-slate-100 focus:border-cyan-400 focus:outline-none"
+              placeholder="D:\images\debian13-base-v0.1.1.qcow2"
             />
             <button
               type="button"
-              onClick={handleImportLocal}
-              className="rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+              className="btn btn-primary"
+              disabled={busy || !importPath.trim()}
+              onClick={() => void handleImportLocal()}
             >
               {t('wizard.importLocal')}
             </button>
@@ -374,71 +348,64 @@ export const WizardPage: React.FC<WizardPageProps> = ({ onComplete }) => {
         )}
 
         {errorMsg && (
-          <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
-            {errorMsg}
+          <div className="notice-banner error" role="alert" style={{ marginTop: 14 }}>
+            <span>{errorMsg}</span>
           </div>
         )}
 
         {mirrors.length > 0 && (
-          <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-            <div className="mb-2 text-xs font-medium text-slate-300">
+          <div style={{ marginTop: 14 }}>
+            <div className="text-secondary" style={{ fontSize: 12, marginBottom: 8 }}>
               {t('wizard.mirrorRaceTitle')}
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="chip-wrap">
               {mirrors.map((m) => (
-                <div
-                  key={m.url}
-                  className={`rounded-md border px-2.5 py-2 text-xs ${
-                    m.selected
-                      ? 'border-cyan-500/60 bg-cyan-950/30 text-cyan-200'
-                      : 'border-slate-800 bg-slate-900 text-slate-400'
-                  }`}
-                >
-                  <div className="truncate font-medium">{m.name}</div>
-                  <div className="mt-0.5 font-mono-code text-[11px]">
-                    {m.latency_ms != null ? `${m.latency_ms} ms` : 'timeout'}
-                    {m.selected ? ' · ★' : ''}
-                  </div>
-                </div>
+                <span key={m.url} className="port-chip mono">
+                  {m.name} · {m.latency_ms != null ? `${m.latency_ms} ms` : 'timeout'}
+                  {m.selected ? ' ★' : ''}
+                </span>
               ))}
             </div>
           </div>
         )}
 
         {progress && (
-          <div className="mt-4 space-y-2 rounded-lg border border-slate-800 bg-slate-950 p-4">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">{progress.mirror_name}</span>
-              <span className="font-mono-code text-cyan-300">
+          <div style={{ marginTop: 16 }}>
+            <div className="row-between" style={{ fontSize: 12, marginBottom: 6 }}>
+              <span>{progress.mirror_name}</span>
+              <span className="mono">
                 {pct}% · {formatBytes(progress.downloaded_bytes)} /{' '}
                 {formatBytes(progress.total_bytes)}
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+            <div className="hairline-track">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all"
-                style={{ width: `${pct}%` }}
+                className="hairline-fill"
+                style={{
+                  width: `${pct}%`,
+                  background:
+                    progress.phase === 'done' ? 'var(--status-ok)' : 'var(--accent-primary)',
+                }}
               />
             </div>
 
             {progress.phase === 'done' && (
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/40 bg-emerald-950/30 p-3">
-                <div className="flex items-start gap-2 text-xs text-emerald-200">
-                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-                  <div>
-                    <div className="font-semibold">{t('wizard.sha256Verified')}</div>
+              <div
+                className="notice-banner ok"
+                style={{ marginTop: 14, flexWrap: 'wrap' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
+                  <ShieldCheck size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600 }}>{t('wizard.sha256Verified')}</div>
                     {progress.sha256 && (
-                      <div className="mt-0.5 break-all font-mono-code text-[11px] text-emerald-300/80">
+                      <div className="mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>
                         SHA-256: {progress.sha256}
                       </div>
                     )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={onComplete}
-                  className="rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-                >
+                <button type="button" className="btn btn-primary" onClick={onComplete}>
                   {t('wizard.enterWorkspace')}
                 </button>
               </div>

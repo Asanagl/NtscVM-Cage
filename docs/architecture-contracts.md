@@ -172,8 +172,19 @@ Mandatory checks performed by `doctor` (plan.md §7.3):
     "listening_ports": []
   }
   ```
+- **`HostMetrics`** (sampled Windows host CPU/RAM and QEMU process footprint):
+  ```json
+  {
+    "logical_cores": 16,
+    "cpu_total_percent": 26.9,
+    "qemu_cpu_percent": 4.1,
+    "ram_total_mb": 32768,
+    "ram_used_mb": 11592,
+    "qemu_ram_mb": 942
+  }
+  ```
 - **`AppSnapshot`** (combined UI polling envelope):
-  `{ "config": VmConfig, "runtime": RuntimeState, "health": HealthSnapshot | null }`
+  `{ "config": VmConfig, "runtime": RuntimeState, "health": HealthSnapshot | null, "host": HostMetrics | null }`
 
 ---
 

@@ -9,6 +9,14 @@ if (typeof globalThis.ResizeObserver === 'undefined') {
   };
 }
 
+// Suppress jsdom's unimplemented canvas stderr when @xterm/xterm loads in tests
+if (typeof HTMLCanvasElement !== 'undefined') {
+  Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+    writable: true,
+    value: () => null,
+  });
+}
+
 // Polyfill matchMedia for jsdom
 if (typeof window !== 'undefined' && !window.matchMedia) {
   Object.defineProperty(window, 'matchMedia', {

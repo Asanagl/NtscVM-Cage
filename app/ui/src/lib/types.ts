@@ -88,6 +88,7 @@ export interface RuntimeState {
   rdp_port: number | null;
   ssh_port: number | null;
   qmp_port: number | null;
+  qemu_pid?: number | null;
   error_message?: string | null;
 }
 
@@ -117,8 +118,21 @@ export interface DownloadProgress {
   error?: string;
 }
 
+/** Windows host resource usage, used to compare QEMU's footprint against the rest of the OS. */
+export interface HostMetrics {
+  logical_cores: number;
+  cpu_total_percent: number;
+  qemu_cpu_percent: number;
+  ram_total_mb: number;
+  ram_used_mb: number;
+  qemu_ram_mb: number;
+}
+
 export interface AppSnapshot {
   config: VmConfig;
   runtime: RuntimeState;
   health: HealthSnapshot | null;
+  host?: HostMetrics | null;
 }
+
+export type ThemeMode = 'light' | 'dark';

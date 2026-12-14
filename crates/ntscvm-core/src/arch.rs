@@ -646,12 +646,25 @@ impl HealthSnapshot {
     }
 }
 
+/// Live host CPU/RAM and QEMU process footprint telemetry for UI resource comparison.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostMetrics {
+    pub logical_cores: u32,
+    pub cpu_total_percent: f64,
+    pub qemu_cpu_percent: f64,
+    pub ram_total_mb: u64,
+    pub ram_used_mb: u64,
+    pub qemu_ram_mb: u64,
+}
+
 /// Combined polling snapshot for Desktop UI (`cmd_get_snapshot`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub config: VmConfig,
     pub runtime: RuntimeState,
     pub health: Option<HealthSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostMetrics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

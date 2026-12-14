@@ -1,23 +1,24 @@
-import React, { useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  Clock,
-  Cpu,
-  HardDrive,
-  MemoryStick,
-  Play,
-  RotateCcw,
-  RefreshCw,
-  Square,
-} from 'lucide-react';
+import { Play, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { HostFootprintCard } from '../components/HostFootprintCard';
 import { NetworkMap } from '../components/NetworkMap';
-import { formatUptime, ipc } from '../lib/ipc';
+import { statusDotClass } from '../components/Sidebar';
+import { DualSparkline, Sparkline } from '../components/Sparkline';
+import { useTelemetryHistory } from '../hooks/useTelemetryHistory';
+import { formatBps, formatBytes, formatUptime, ipc } from '../lib/ipc';
 import type { AppSnapshot } from '../lib/types';
 
 interface OverviewPageProps {
   snapshot: AppSnapshot;
   onRefresh: () => Promise<void>;
   onNavigatePorts: () => void;
+}
+
+interface BannerState {
+  kind: 'ok' | 'error';
+  text: string;
 }
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
@@ -27,189 +28,309 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
 }) => {
   const { t } = useTranslation();
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<BannerState | null>(null);
+  const [resetDialogOpen, setResetDialogOpen] = useState(false);
 
-  const running = snapshot.runtime.state === 'Running';
+  const vmState = snapshot.runtime.state;
+  const running = vmState === 'Running';
+  const isError = vmState === 'Error';
   const health = snapshot.health;
 
-  const runAction = async (key: string, fn: () => Promise<unknown>, msg?: string) => {
-    setBusyAction(key);
-    setBanner(null);
-    try {
-      await fn();
-      await onRefresh();
-      if (msg) setBanner(msg);
-    } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const history = useTelemetryHistory(health, running);
 
-  const handleToggleCapture = async () => {
-    if (health?.capture_active) {
-      await runAction(
-        'capture',
-        async () => {
-          const res = await ipc.stopCapture();
-          setBanner(`Saved capture: ${res.file}`);
+  const { cpuSeries, ramSeries, rxSeries, txSeries } = useMemo(() => {
+    const cpu = history.map((s) => s.cpu);
+    const ram = history.map((s) => s.ramMb);
+    const rx = history.map((s) => s.rxBps / 1024);
+    const tx = history.map((s) => s.txBps / 1024);
+    return { cpuSeries: cpu, ramSeries: ram, rxSeries: rx, txSeries: tx };
+  }, [history]);
+
+  const runAction = useCallback(
+    async (key: string, fn: () => Promise<string | void>) => {
+      setBusyAction(key);
+      try {
+        const message = await fn();
+        await onRefresh();
+        if (message) {
+          setBanner({ kind: 'ok', text: message });
+        } else {
+          setBanner(null);
         }
-      );
-    } else {
-      await runAction('capture', () => ipc.startCapture());
-    }
-  };
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [onRefresh]
+  );
 
+  const handleToggleCapture = useCallback(() => {
+    if (health?.capture_active) {
+      void runAction('capture', async () => {
+        const res = await ipc.stopCapture();
+        return `${t('overview.captureSaved')}: ${res.file}`;
+      });
+    } else {
+      void runAction('capture', async () => {
+        await ipc.startCapture();
+      });
+    }
+  }, [health?.capture_active, runAction, t]);
+
+  const handleConfirmReset = useCallback(() => {
+    setResetDialogOpen(false);
+    void runAction('reset', async () => {
+      await ipc.resetSystem();
+      return t('overview.resetDone');
+    });
+  }, [runAction, t]);
+
+  const ramTotalMb =
+    health && health.ram_total_mb > 0 ? health.ram_total_mb : snapshot.config.memory_mb;
   const ramPct =
-    health && health.ram_total_mb > 0
-      ? Math.round((health.ram_used_mb / health.ram_total_mb) * 100)
+    running && health && ramTotalMb > 0
+      ? Math.min(100, Math.round((health.ram_used_mb / ramTotalMb) * 100))
       : 0;
+
+  const diskTotalGb = health && health.disk_total_gb > 0 ? health.disk_total_gb : null;
   const diskPct =
-    health && health.disk_total_gb > 0
-      ? Math.round((health.disk_used_gb / health.disk_total_gb) * 100)
+    running && health && diskTotalGb
+      ? Math.min(100, Math.round((health.disk_used_gb / diskTotalGb) * 100))
       : 0;
+
+  const heroTitle = running
+    ? t('overview.heroRunning')
+    : isError
+    ? t('overview.heroError')
+    : vmState === 'Stopped' || vmState === 'Uninitialized'
+    ? t('overview.heroStopped')
+    : t(`status.${vmState}`);
+
+  const tierLabel =
+    snapshot.runtime.tier === 'desktop' ? t('status.desktopTier') : t('status.baseTier');
+  const uptimeText = running && health ? formatUptime(health.uptime_secs) : '—';
+  const dotClass = statusDotClass(vmState);
 
   return (
-    <div className="space-y-5 pb-6">
-      {/* Header + Power Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="section-gap">
+      {/* Page Header */}
+      <div className="page-header">
         <div>
-          <h1 className="text-xl font-bold text-slate-100">{t('overview.title')}</h1>
-          <p className="mt-0.5 text-xs text-slate-400">{t('overview.subtitle')}</p>
+          <h1 className="page-title">{t('overview.title')}</h1>
+          <p className="page-subtitle">{t('overview.subtitle')}</p>
         </div>
+      </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+      {/* Action / Capture Banner */}
+      {banner && (
+        <div className={`notice-banner ${banner.kind}`} role="status">
+          <span>{banner.text}</span>
           <button
             type="button"
-            disabled={running || busyAction !== null}
-            onClick={() => runAction('start', () => ipc.startVm())}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setBanner(null)}
+            aria-label={t('app.dismiss')}
           >
-            <Play className="h-3.5 w-3.5 fill-current" />
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Runtime Error Banner */}
+      {isError && snapshot.runtime.error_message && (
+        <div className="notice-banner error" role="alert">
+          <span>{snapshot.runtime.error_message}</span>
+        </div>
+      )}
+
+      {/* Hero VM State & Power Strip */}
+      <section className="card hero-strip">
+        <div className="hero-meta">
+          <div className="hero-state-row">
+            <span className={`status-dot ${dotClass}`} />
+            <span className="hero-state-title">{heroTitle}</span>
+            <span className="tag-subtle">{tierLabel}</span>
+          </div>
+          <div className="hero-specs mono">
+            {snapshot.config.vcpus} vCPU · {snapshot.config.memory_mb} MiB ·{' '}
+            {snapshot.runtime.accel.toUpperCase()} · {t('overview.uptime')} {uptimeText}
+            {running && snapshot.runtime.qemu_pid ? ` · PID ${snapshot.runtime.qemu_pid}` : ''}
+          </div>
+        </div>
+
+        <div className="btn-group">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={running || busyAction !== null}
+            onClick={() => runAction('start', () => ipc.startVm().then(() => undefined))}
+          >
+            <Play size={13} fill="currentColor" />
             {t('overview.start')}
           </button>
 
           <button
             type="button"
+            className="btn"
             disabled={!running || busyAction !== null}
-            onClick={() => runAction('stop', () => ipc.stopVm())}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+            onClick={() => runAction('stop', () => ipc.stopVm().then(() => undefined))}
           >
-            <Square className="h-3.5 w-3.5 fill-current" />
+            <Square size={12} fill="currentColor" />
             {t('overview.stop')}
           </button>
 
           <button
             type="button"
+            className="btn"
             disabled={!running || busyAction !== null}
-            onClick={() => runAction('restart', () => ipc.restartVm())}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+            onClick={() => runAction('restart', () => ipc.restartVm().then(() => undefined))}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw size={13} />
             {t('overview.restart')}
           </button>
 
           <button
             type="button"
+            className="btn btn-danger-outline"
             disabled={busyAction !== null}
-            onClick={() => {
-              if (window.confirm(t('overview.resetConfirm'))) {
-                runAction('reset', () => ipc.resetSystem());
-              }
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-40"
+            onClick={() => setResetDialogOpen(true)}
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <RotateCcw size={13} />
             {t('overview.resetSystem')}
           </button>
         </div>
+      </section>
+
+      {/* Guest Telemetry 4-up Grid */}
+      <div>
+        <h2 className="section-label">{t('overview.vmMetrics')}</h2>
+        <div className="metrics-grid">
+          {/* VM CPU */}
+          <div className="card metric-card">
+            <div>
+              <div className="metric-top">
+                <span>{t('overview.cpuUsage')}</span>
+                <span className="mono">{snapshot.config.vcpus} vCPU</span>
+              </div>
+              <div className="metric-value mono">
+                {running && health ? `${health.cpu_percent.toFixed(1)}%` : '—'}
+              </div>
+              <div className="metric-sub">{snapshot.runtime.accel.toUpperCase()}</div>
+            </div>
+            <div>
+              <Sparkline
+                values={running ? cpuSeries : [0, 0]}
+                maxVal={100}
+                color="var(--accent-blue)"
+              />
+              <div className="hairline-track" style={{ marginTop: 8 }}>
+                <div
+                  className="hairline-fill"
+                  style={{
+                    width: `${running && health ? Math.min(100, health.cpu_percent) : 0}%`,
+                    background: 'var(--accent-blue)',
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* VM RAM */}
+          <div className="card metric-card">
+            <div>
+              <div className="metric-top">
+                <span>{t('overview.ramUsage')}</span>
+                <span className="mono">{ramPct}%</span>
+              </div>
+              <div className="metric-value mono">
+                {running && health ? `${health.ram_used_mb} MiB` : '—'}
+              </div>
+              <div className="metric-sub mono">/ {ramTotalMb} MiB</div>
+            </div>
+            <div>
+              <Sparkline
+                values={running ? ramSeries : [0, 0]}
+                maxVal={ramTotalMb}
+                color="var(--status-ok)"
+              />
+              <div className="hairline-track" style={{ marginTop: 8 }}>
+                <div
+                  className="hairline-fill"
+                  style={{ width: `${ramPct}%`, background: 'var(--status-ok)' }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* VM Disk */}
+          <div className="card metric-card">
+            <div>
+              <div className="metric-top">
+                <span>{t('overview.diskUsage')}</span>
+                <span className="mono">{diskPct}%</span>
+              </div>
+              <div className="metric-value mono">
+                {running && health ? `${health.disk_used_gb.toFixed(1)} GB` : '—'}
+              </div>
+              <div className="metric-sub mono">
+                {diskTotalGb ? `/ ${diskTotalGb.toFixed(0)} GB` : '—'}
+              </div>
+            </div>
+            <div>
+              <div className="metric-sub" style={{ marginBottom: 10 }}>
+                {t('overview.dualDiskNote')}
+              </div>
+              <div className="hairline-track">
+                <div
+                  className="hairline-fill"
+                  style={{ width: `${diskPct}%`, background: 'var(--accent-violet)' }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Network Throughput */}
+          <div className="card metric-card">
+            <div>
+              <div className="metric-top">
+                <span>{t('overview.netThroughput')}</span>
+                <span className="mono">eth0</span>
+              </div>
+              <div className="metric-value compact mono">
+                {running && health ? (
+                  <>
+                    <div>↓ {formatBps(health.rx_bps)}</div>
+                    <div className="text-secondary" style={{ fontSize: 14 }}>
+                      ↑ {formatBps(health.tx_bps)}
+                    </div>
+                  </>
+                ) : (
+                  '—'
+                )}
+              </div>
+              <div className="metric-sub mono">
+                {running && health ? `RX ${formatBytes(health.rx_bytes)}` : '—'}
+              </div>
+            </div>
+            <DualSparkline
+              primary={running ? rxSeries : [0, 0]}
+              secondary={running ? txSeries : [0, 0]}
+              primaryColor="var(--accent-cyan)"
+              secondaryColor="var(--text-muted)"
+            />
+          </div>
+        </div>
       </div>
 
-      {banner && (
-        <div className="rounded-lg border border-cyan-500/30 bg-cyan-950/40 px-3.5 py-2 text-xs text-cyan-200">
-          {banner}
-        </div>
-      )}
+      {/* Windows Host Resource Comparison */}
+      <HostFootprintCard host={snapshot.host} />
 
-      {/* Live CPU / RAM / Disk / Uptime Gauges */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>{t('overview.cpuUsage')}</span>
-            <Cpu className="h-4 w-4 text-cyan-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold font-mono-code text-slate-100">
-            {running && health ? `${health.cpu_percent.toFixed(1)}%` : '—'}
-          </div>
-          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className="h-full rounded-full bg-cyan-400 transition-all"
-              style={{ width: `${running && health ? Math.min(100, health.cpu_percent) : 0}%` }}
-            />
-          </div>
-          <div className="mt-1.5 text-[11px] text-slate-500">
-            {snapshot.config.vcpus} vCPU · {snapshot.runtime.accel.toUpperCase()}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>{t('overview.ramUsage')}</span>
-            <MemoryStick className="h-4 w-4 text-emerald-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold font-mono-code text-slate-100">
-            {running && health ? `${health.ram_used_mb} MiB` : '—'}
-          </div>
-          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className="h-full rounded-full bg-emerald-400 transition-all"
-              style={{ width: `${running ? ramPct : 0}%` }}
-            />
-          </div>
-          <div className="mt-1.5 text-[11px] text-slate-500">
-            / {snapshot.config.memory_mb} MiB ({ramPct}%)
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>{t('overview.diskUsage')}</span>
-            <HardDrive className="h-4 w-4 text-violet-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold font-mono-code text-slate-100">
-            {running && health ? `${health.disk_used_gb.toFixed(1)} GB` : '—'}
-          </div>
-          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className="h-full rounded-full bg-violet-400 transition-all"
-              style={{ width: `${running ? diskPct : 0}%` }}
-            />
-          </div>
-          <div className="mt-1.5 text-[11px] text-slate-500">
-            system.qcow2 (32 GB) + home.qcow2 (32 GB)
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>{t('overview.uptime')}</span>
-            <Clock className="h-4 w-4 text-amber-400" />
-          </div>
-          <div className="mt-2 text-2xl font-bold font-mono-code text-slate-100">
-            {running && health ? formatUptime(health.uptime_secs) : '—'}
-          </div>
-          <div className="mt-3 text-[11px] text-slate-400">
-            Tier:{' '}
-            <span className="font-semibold text-slate-200">
-              {snapshot.runtime.tier === 'desktop'
-                ? t('status.desktopTier')
-                : t('status.baseTier')}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Live Network Topology Map */}
+      {/* Live Network Topology */}
       <NetworkMap
         running={running}
         rules={snapshot.config.port_forwards}
@@ -217,6 +338,19 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         onToggleCapture={handleToggleCapture}
         captureBusy={busyAction === 'capture'}
         onNavigatePorts={onNavigatePorts}
+      />
+
+      {/* Custom Reset System Confirm Dialog */}
+      <ConfirmDialog
+        open={resetDialogOpen}
+        title={t('overview.resetTitle')}
+        description={t('overview.resetConfirm')}
+        confirmLabel={t('overview.resetSystem')}
+        cancelLabel={t('ports.cancel')}
+        tone="danger"
+        busy={busyAction === 'reset'}
+        onConfirm={handleConfirmReset}
+        onCancel={() => setResetDialogOpen(false)}
       />
     </div>
   );

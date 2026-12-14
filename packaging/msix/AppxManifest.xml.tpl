@@ -41,7 +41,7 @@
       <uap:VisualElements
         DisplayName="{{DISPLAY_NAME}}"
         Description="即装即用的 Windows 本地 Linux 计算机网络实验虚拟机 (NtscVM-Cage)"
-        BackgroundColor="#0F172A"
+        BackgroundColor="#09090B"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />

@@ -225,8 +225,8 @@
   .brand-mark {
     width: 48px;
     height: 48px;
-    border-radius: 12px;
-    background: var(--accent-primary);
+    border-radius: 10px;
+    background: transparent;
     color: var(--accent-primary-fg);
     display: inline-flex;
     align-items: center;

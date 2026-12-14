@@ -95,12 +95,16 @@ describe('NtscVM-Cage v0.1.1 UI, Hooks & IPC Suite', () => {
     // Version v0.1.1 in sidebar header
     expect(screen.getByText('v0.1.1')).toBeInTheDocument();
 
-    // Caged Linux Penguin SVG logo (desktop 48x48 + mobile 32x32) with amber beak/feet
+    // Square vertical-bar cage + sitting Linux Penguin SVG logo (desktop 48x48 + mobile 32x32)
     const desktopLogo = screen.getByTestId('brand-logo');
     const mobileLogo = screen.getByTestId('brand-logo-sm');
-    expect(desktopLogo.querySelector('svg')).toHaveAttribute('width', '36');
-    expect(mobileLogo.querySelector('svg')).toHaveAttribute('width', '24');
-    expect(desktopLogo.innerHTML).toContain('#f59e0b');
+    expect(desktopLogo.querySelector('svg')).toHaveAttribute('viewBox', '0 0 128 128');
+    expect(desktopLogo.querySelector('svg')).toHaveAttribute('width', '100%');
+    expect(mobileLogo.querySelector('svg')).toHaveAttribute('width', '100%');
+    expect(desktopLogo.innerHTML.toLowerCase()).toContain('#fbbf24');
+    expect(desktopLogo.querySelector('clipPath')?.id).not.toBe(
+      mobileLogo.querySelector('clipPath')?.id
+    );
 
     // Default theme is light; toggling persists dark -> light in localStorage and data-theme
     expect(document.documentElement.dataset.theme).toBe('light');

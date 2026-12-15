@@ -74,6 +74,7 @@ async def test_apt_mirror_concurrent_probe_and_atomic_write(tmp_path: Path) -> N
     sources_path = tmp_path / "etc" / "apt" / "sources.list.d" / "debian.sources"
     cfg = RuntimeConfig(
         agent_token="tok",
+        distro="debian13",
         home_root=tmp_path,
         apt_sources_path=sources_path,
     )

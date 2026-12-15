@@ -12,36 +12,54 @@ use tokio::time::sleep;
 
 use crate::agent_client::AgentClient;
 use crate::arch::{
-    AgentTransport, CoreError, CoreResult, FwCfgPayload, GUEST_NOVNC_WS_PORT, GUEST_SSH_PORT,
-    GUEST_XRDP_PORT, HealthSnapshot, ImageTier, PortForwardRule, Protocol, ResetMode, RuntimeState,
-    VmConfig, VmLifecycle, VmState, async_trait,
+    AgentTransport, CoreError, CoreResult, DistroId, DownloadPhase, DownloadProgress, FwCfgPayload,
+    GUEST_NOVNC_WS_PORT, GUEST_SSH_PORT, GUEST_XRDP_PORT, HealthSnapshot, ImageTier,
+    PortForwardRule, Protocol, ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance,
+    VmLifecycle, VmState, async_trait,
 };
 use crate::config::{
-    atomic_write_json, load_config, remove_port_forward as remove_config_pf,
+    atomic_write_json, load_config, mutate_config, remove_port_forward as remove_config_pf,
     resolve_paths_with_config, save_config, upsert_port_forward, validate_bind_addr,
     validate_config,
 };
 use crate::doctor::run_doctor;
 use crate::downloader::{
     ImageManifest, ImageStatusSnapshot, download_image, find_images_manifest_for_paths,
-    find_local_tier_image, get_image_status, import_local_image, is_real_sha256,
+    find_local_distro_image, get_image_status, import_local_image, is_real_sha256,
 };
 use crate::events::{append_event, export_diagnostic_bundle};
 use crate::job_object::{JobObject, guard_tokio_child};
 use crate::lock::InstanceLock;
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, sanitize_instance_id};
+use crate::provisioner::{NoCloudSeedSpec, spawn_nocloud_seed_server};
 use crate::qemu::{
-    QemuLaunchSpec, build_qemu_args, check_disk_image, create_home_disk, create_system_overlay,
-    rebase_system_overlay_relative, reset_disks, write_fw_cfg,
+    NoCloudBootConfig, QemuLaunchSpec, build_nocloud_qemu_args, build_qemu_args, check_disk_image,
+    create_home_disk, create_local_qcow2_overlay, create_system_overlay,
+    inspect_qcow2_backing_filename, rebase_system_overlay_relative,
 };
 use crate::qmp::{
-    DEFAULT_QMP_COMMAND_TIMEOUT, QmpClient, QmpSessionState, allocate_ephemeral_port,
+    DEFAULT_QMP_COMMAND_TIMEOUT, QmpClient, QmpSessionState, allocate_distinct_ephemeral_ports,
     check_host_port_available,
 };
-use crate::secrets::{ensure_ssh_keypair, generate_agent_token, write_ssh_config};
+use crate::secrets::{
+    collect_ssh_public_keys, generate_agent_token, load_or_create_secrets,
+    restrict_file_to_current_user, write_ssh_config,
+};
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(25);
 const AGENT_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const NOCLOUD_PROVISION_TIMEOUT: Duration = Duration::from_secs(1200);
+
+/// Input parameters for creating and NoCloud-provisioning a new distro instance.
+#[derive(Debug, Clone)]
+pub struct CreateInstanceRequest<'a> {
+    pub name: String,
+    pub distro: DistroId,
+    pub toolkits: Vec<ToolkitId>,
+    pub vcpus: u32,
+    pub memory_mb: u32,
+    pub manifest_path: Option<&'a Path>,
+}
 
 #[derive(Default)]
 struct LiveSession {
@@ -114,6 +132,13 @@ impl VmManager {
         Ok(config.clone())
     }
 
+    pub fn mutate_config<F>(&self, f: F) -> CoreResult<VmConfig>
+    where
+        F: FnOnce(&mut VmConfig) -> CoreResult<()>,
+    {
+        mutate_config(&self.base_paths, f)
+    }
+
     /// Resolve effective `AppPaths` taking `config.storage_dir` into account.
     pub fn effective_paths(&self) -> CoreResult<AppPaths> {
         let cfg = self.load_config()?;
@@ -131,31 +156,475 @@ impl VmManager {
         Ok(get_image_status(&paths, cfg.tier))
     }
 
+    fn resolve_active_instance(&self, cfg: &VmConfig) -> VmInstance {
+        cfg.active_instance()
+            .cloned()
+            .unwrap_or_else(|| VmInstance {
+                id: if cfg.active_instance_id.is_empty() {
+                    "default".to_string()
+                } else {
+                    cfg.active_instance_id.clone()
+                },
+                name: DistroId::Debian13.display_name().to_string(),
+                distro: DistroId::Debian13,
+                tier: cfg.tier,
+                toolkits: if cfg.tier == ImageTier::Desktop {
+                    vec![ToolkitId::NetCore, ToolkitId::PacketSec, ToolkitId::Desktop]
+                } else {
+                    vec![ToolkitId::NetCore, ToolkitId::PacketSec]
+                },
+                vcpus: cfg.vcpus,
+                memory_mb: cfg.memory_mb,
+                provisioned: cfg.setup_completed,
+                legacy_prebuilt: true,
+                created_at: String::new(),
+            })
+    }
+
+    pub fn list_instances(&self) -> CoreResult<Vec<VmInstance>> {
+        Ok(self.load_config()?.instances)
+    }
+
+    /// Switch active VM instance (stops currently running VM gracefully first if needed).
+    pub async fn switch_instance(&self, instance_id: &str) -> CoreResult<VmConfig> {
+        let pre_rt = self.status().await?;
+        if pre_rt.state.is_active() {
+            self.stop().await?;
+        }
+
+        let _life_guard = self.lifecycle_lock.lock().await;
+        let _inst_guard = self.acquire_transient_lock()?;
+
+        mutate_config(&self.base_paths, |cfg| {
+            let Some(target) = cfg.instances.iter().find(|i| i.id == instance_id).cloned() else {
+                return Err(CoreError::ConfigError(format!(
+                    "instance `{instance_id}` not found"
+                )));
+            };
+            cfg.active_instance_id = target.id.clone();
+            cfg.tier = target.tier;
+            cfg.vcpus = target.vcpus;
+            cfg.memory_mb = target.memory_mb;
+            Ok(())
+        })
+    }
+
+    /// Delete an instance and its isolated disk directory (`vm/<id>`).
+    pub async fn delete_instance(&self, instance_id: &str) -> CoreResult<VmConfig> {
+        let pre_rt = self.status().await?;
+        if pre_rt.state.is_active() && pre_rt.instance_id == instance_id {
+            self.stop().await?;
+        }
+
+        let _life_guard = self.lifecycle_lock.lock().await;
+        let _inst_guard = self.acquire_transient_lock()?;
+
+        let rt_now = self.status().await?;
+        if rt_now.state.is_active() && rt_now.instance_id == instance_id {
+            return Err(CoreError::InvalidStateTransition {
+                from: rt_now.state,
+                to: VmState::Stopped,
+                action: "delete_instance: instance is still active".into(),
+            });
+        }
+
+        let cfg_snapshot = self.load_config()?;
+        if !cfg_snapshot.instances.iter().any(|i| i.id == instance_id) {
+            return Err(CoreError::ConfigError(format!(
+                "instance `{instance_id}` not found"
+            )));
+        }
+
+        let paths = resolve_paths_with_config(&self.base_paths, &cfg_snapshot);
+        let inst_dir = paths.instance_vm_dir(instance_id);
+        if inst_dir == paths.vm_dir() {
+            for f in [
+                "system.qcow2",
+                "provisioned-base.qcow2",
+                "home.qcow2",
+                "fw_cfg.json",
+                "runtime.json",
+                "serial.log",
+                "qemu.pid",
+            ] {
+                let p = inst_dir.join(f);
+                if p.is_file() {
+                    fs::remove_file(&p)?;
+                }
+            }
+        } else if inst_dir.is_dir() {
+            fs::remove_dir_all(&inst_dir)?;
+        }
+
+        mutate_config(&self.base_paths, |cfg| {
+            cfg.instances.retain(|i| i.id != instance_id);
+            if cfg.active_instance_id == instance_id
+                || !cfg.instances.iter().any(|i| i.id == cfg.active_instance_id)
+            {
+                if let Some(first) = cfg.instances.first().cloned() {
+                    cfg.active_instance_id = first.id;
+                    cfg.tier = first.tier;
+                    cfg.vcpus = first.vcpus;
+                    cfg.memory_mb = first.memory_mb;
+                } else {
+                    cfg.active_instance_id = "default".to_string();
+                    cfg.setup_completed = false;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Create and provision a new multi-distro instance using official cloud images + NoCloud.
+    pub async fn create_and_provision_instance<F>(
+        &self,
+        req: CreateInstanceRequest<'_>,
+        mut on_progress: F,
+    ) -> CoreResult<VmInstance>
+    where
+        F: FnMut(DownloadProgress) + Send,
+    {
+        if req.vcpus == 0 || req.vcpus > 64 || req.memory_mb < 512 || req.memory_mb > 131_072 {
+            return Err(CoreError::ConfigError(format!(
+                "invalid compute resources: vcpus={} (1..=64), memory_mb={} (512..=131072)",
+                req.vcpus, req.memory_mb
+            )));
+        }
+
+        let pre_rt = self.status().await?;
+        if pre_rt.state.is_active() {
+            self.stop().await?;
+        }
+
+        let _life_guard = self.lifecycle_lock.lock().await;
+        let _inst_guard = self.acquire_transient_lock()?;
+
+        let cfg = self.load_config()?;
+        let paths = resolve_paths_with_config(&self.base_paths, &cfg);
+        paths.ensure_dirs()?;
+
+        let doctor = run_doctor(&paths);
+        if !doctor.passed {
+            let blockers: Vec<String> = doctor
+                .checks
+                .iter()
+                .filter(|c| c.blocking && c.status == crate::arch::CheckStatus::Fail)
+                .map(|c| format!("{}: {}", c.id, c.message))
+                .collect();
+            return Err(CoreError::DoctorBlocked(blockers.join("; ")));
+        }
+
+        let manifest_file = req
+            .manifest_path
+            .map(PathBuf::from)
+            .or_else(|| find_images_manifest_for_paths(&paths))
+            .ok_or_else(|| CoreError::DownloadError("images-manifest.json not found".into()))?;
+        let manifest = ImageManifest::load_from_file(&manifest_file)?;
+        let distro = req.distro;
+        let cloud_entry = manifest.find_cloud_distro(distro).ok_or_else(|| {
+            CoreError::DownloadError(format!("cloud image for `{distro}` not found in manifest"))
+        })?;
+
+        let tier = if req.toolkits.contains(&ToolkitId::Desktop) {
+            ImageTier::Desktop
+        } else {
+            ImageTier::Base
+        };
+        let base_prefix = sanitize_instance_id(&format!(
+            "{}-{}",
+            distro.as_str(),
+            Utc::now().timestamp_millis()
+        ));
+        let mut instance_id = base_prefix.clone();
+        let mut suffix = 1usize;
+        while cfg.instances.iter().any(|i| i.id == instance_id) {
+            instance_id = format!("{base_prefix}-{suffix}");
+            suffix += 1;
+        }
+        let display_name = if req.name.trim().is_empty() {
+            distro.display_name().to_string()
+        } else {
+            req.name.trim().to_string()
+        };
+
+        let cloud_backing = download_image(&paths, cloud_entry, &mut on_progress).await?;
+
+        let qemu_bin = paths.qemu_system_binary().ok_or_else(|| {
+            CoreError::QemuProcessError("qemu-system-x86_64 binary not found".into())
+        })?;
+        let qemu_img = paths
+            .qemu_img_binary()
+            .ok_or_else(|| CoreError::DiskImageError("qemu-img binary not found".into()))?;
+
+        let inst_dir = paths.instance_vm_dir(&instance_id);
+        let sys_disk = paths.instance_system_disk(&instance_id);
+        let prov_base_disk = paths.instance_provisioned_base_disk(&instance_id);
+        let home_disk = paths.instance_home_disk(&instance_id);
+        let serial_log = paths.instance_serial_log_file(&instance_id);
+        let pid_file = paths.instance_qemu_pid_file(&instance_id);
+
+        struct FailedProvisionDirCleanup<'a>(&'a Path, bool);
+        impl Drop for FailedProvisionDirCleanup<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = fs::remove_dir_all(self.0);
+                }
+            }
+        }
+        let mut cleanup_guard = FailedProvisionDirCleanup(&inst_dir, true);
+
+        create_system_overlay(
+            &qemu_img,
+            &cloud_backing,
+            &prov_base_disk,
+            cfg.system_disk_gb,
+        )?;
+        create_home_disk(&qemu_img, &home_disk, cfg.home_disk_gb, true)?;
+
+        on_progress(DownloadProgress {
+            tier,
+            distro: Some(distro),
+            mirror_name: distro.display_name().into(),
+            downloaded_bytes: 0,
+            total_bytes: 6,
+            speed_bps: 0,
+            phase: DownloadPhase::Provisioning,
+            step_index: Some(0),
+            step_total: Some(6),
+            stage_message: Some("Booting cloud image with NoCloud seed".into()),
+            sha256: None,
+            error: None,
+        });
+
+        let secrets = load_or_create_secrets(&paths)?;
+        let ssh_keys = collect_ssh_public_keys(
+            &paths,
+            cfg.import_host_ssh_keys,
+            &cfg.custom_ssh_public_keys,
+        )?;
+        let seed_spec = NoCloudSeedSpec {
+            instance_id: instance_id.clone(),
+            hostname: "ntscvm".into(),
+            distro,
+            toolkits: req.toolkits.clone(),
+            ssh_public_keys: ssh_keys,
+            rdp_password: secrets.rdp_password,
+            host_proxy_port: cfg.host_proxy_port,
+        };
+        let (seed_port, seed_token, mut progress_rx, shutdown_tx) =
+            spawn_nocloud_seed_server(seed_spec).await?;
+
+        let active_accel = cfg.accel.resolve(doctor.whpx_available);
+        let nocloud_cfg = NoCloudBootConfig {
+            accel: active_accel,
+            vcpus: req.vcpus,
+            memory_mb: req.memory_mb,
+            system_disk: &prov_base_disk,
+            home_disk: &home_disk,
+            serial_log: &serial_log,
+            pid_file: &pid_file,
+            seed_port,
+            seed_token: &seed_token,
+        };
+        let args = build_nocloud_qemu_args(&nocloud_cfg);
+
+        let mut cmd = TokioCommand::new(&qemu_bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| CoreError::QemuProcessError(format!("failed to spawn QEMU: {e}")))?;
+        let job = match guard_tokio_child(&child) {
+            Ok(j) => j,
+            Err(err) => {
+                let _ = shutdown_tx.send(());
+                let _ = child.kill().await;
+                let _ = fs::remove_file(&pid_file);
+                return Err(err);
+            }
+        };
+
+        let mut saw_done = false;
+        let deadline = Instant::now() + NOCLOUD_PROVISION_TIMEOUT;
+        loop {
+            while let Ok(evt) = progress_rx.try_recv() {
+                if evt.stage == "done" {
+                    saw_done = true;
+                }
+                on_progress(DownloadProgress {
+                    tier,
+                    distro: Some(distro),
+                    mirror_name: distro.display_name().into(),
+                    downloaded_bytes: evt.step as u64,
+                    total_bytes: evt.total as u64,
+                    speed_bps: 0,
+                    phase: DownloadPhase::Provisioning,
+                    step_index: Some(evt.step),
+                    step_total: Some(evt.total),
+                    stage_message: Some(evt.message),
+                    sha256: None,
+                    error: None,
+                });
+            }
+
+            if let Ok(Some(status)) = child.try_wait() {
+                while let Ok(evt) = progress_rx.try_recv() {
+                    if evt.stage == "done" {
+                        saw_done = true;
+                    }
+                }
+                let _ = shutdown_tx.send(());
+                let _ = fs::remove_file(&pid_file);
+                if !status.success() {
+                    return Err(CoreError::QemuProcessError(format!(
+                        "cloud provisioning QEMU exited with status {status}"
+                    )));
+                }
+                if !saw_done {
+                    return Err(CoreError::QemuProcessError(format!(
+                        "cloud provisioning did not complete (`done` event not received; check {})",
+                        serial_log.display()
+                    )));
+                }
+                break;
+            }
+
+            if Instant::now() >= deadline {
+                let _ = shutdown_tx.send(());
+                let _ = job.terminate(1);
+                let _ = child.kill().await;
+                let _ = fs::remove_file(&pid_file);
+                return Err(CoreError::QemuProcessError(
+                    "NoCloud provisioning timed out after 20 minutes".into(),
+                ));
+            }
+            sleep(Duration::from_millis(400)).await;
+        }
+        drop(job);
+
+        create_local_qcow2_overlay(
+            &qemu_img,
+            "provisioned-base.qcow2",
+            &sys_disk,
+            cfg.system_disk_gb,
+        )?;
+
+        let instance = VmInstance {
+            id: instance_id.clone(),
+            name: display_name,
+            distro,
+            tier,
+            toolkits: req.toolkits,
+            vcpus: req.vcpus,
+            memory_mb: req.memory_mb,
+            provisioned: true,
+            legacy_prebuilt: false,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        let inst_clone = instance.clone();
+        mutate_config(&self.base_paths, |cfg_mut| {
+            cfg_mut.instances.push(inst_clone);
+            cfg_mut.active_instance_id = instance_id.clone();
+            cfg_mut.tier = tier;
+            cfg_mut.vcpus = req.vcpus;
+            cfg_mut.memory_mb = req.memory_mb;
+            cfg_mut.setup_completed = true;
+            Ok(())
+        })?;
+
+        let rt = RuntimeState {
+            state: VmState::Stopped,
+            instance_id: instance_id.clone(),
+            distro,
+            tier,
+            accel: active_accel,
+            ..Default::default()
+        };
+        let rt_path = paths.instance_runtime_state_file(&instance_id);
+        atomic_write_json(&rt_path, &rt)?;
+        restrict_file_to_current_user(&rt_path);
+        cleanup_guard.1 = false;
+
+        on_progress(DownloadProgress {
+            tier,
+            distro: Some(distro),
+            mirror_name: distro.display_name().into(),
+            downloaded_bytes: 6,
+            total_bytes: 6,
+            speed_bps: 0,
+            phase: DownloadPhase::Done,
+            step_index: Some(6),
+            step_total: Some(6),
+            stage_message: Some("Ready".into()),
+            sha256: None,
+            error: None,
+        });
+
+        Ok(instance)
+    }
+
     pub fn read_runtime_state(&self) -> CoreResult<RuntimeState> {
-        let paths = self.effective_paths()?;
-        let file = paths.runtime_state_file();
-        if !file.is_file() {
-            let cfg = self.load_config()?;
-            let status = get_image_status(&paths, cfg.tier);
-            let initial_state = if status.base_ready {
+        let cfg = self.load_config()?;
+        let paths = resolve_paths_with_config(&self.base_paths, &cfg);
+        let inst = self.resolve_active_instance(&cfg);
+        let file = paths.instance_runtime_state_file(&inst.id);
+        let legacy_file = paths.runtime_state_file();
+        let target_file = if file.is_file() {
+            file
+        } else if inst.id == "default" && legacy_file.is_file() {
+            legacy_file
+        } else {
+            let local_img = find_local_distro_image(
+                &paths,
+                inst.distro,
+                if inst.legacy_prebuilt {
+                    Some(inst.tier)
+                } else {
+                    None
+                },
+            );
+            let initial_state = if local_img.is_some() && (inst.provisioned || inst.legacy_prebuilt)
+            {
                 VmState::Stopped
             } else {
                 VmState::Uninitialized
             };
             return Ok(RuntimeState {
                 state: initial_state,
-                tier: cfg.tier,
+                instance_id: inst.id,
+                distro: inst.distro,
+                tier: inst.tier,
                 accel: cfg.accel,
                 ..Default::default()
             });
+        };
+        let raw = fs::read_to_string(&target_file)?;
+        let mut rt: RuntimeState = serde_json::from_str(&raw)?;
+        if rt.instance_id.is_empty() {
+            rt.instance_id = inst.id;
         }
-        let raw = fs::read_to_string(&file)?;
-        let rt: RuntimeState = serde_json::from_str(&raw)?;
         Ok(rt)
     }
 
     fn persist_runtime_state(&self, paths: &AppPaths, state: &RuntimeState) -> CoreResult<()> {
-        atomic_write_json(&paths.runtime_state_file(), state)
+        let id = if state.instance_id.is_empty() {
+            "default"
+        } else {
+            state.instance_id.as_str()
+        };
+        let target = paths.instance_runtime_state_file(id);
+        atomic_write_json(&target, state)?;
+        restrict_file_to_current_user(&target);
+        Ok(())
     }
 
     /// Create an authenticated `AgentClient` for the currently active VM.
@@ -214,36 +683,106 @@ impl VmManager {
             });
         }
 
-        let mut cfg = self.load_config()?;
+        let cfg = self.load_config()?;
         let old_paths = resolve_paths_with_config(&self.base_paths, &cfg);
         let new_dir_owned = new_dir.to_path_buf();
-        let migrated =
-            tokio::task::spawn_blocking(move || old_paths.migrate_storage_dir(&new_dir_owned))
-                .await
-                .map_err(|e| CoreError::Other(format!("migration task failed: {e}")))??;
+        let old_paths_clone = old_paths.clone();
+        let migrated = tokio::task::spawn_blocking(move || {
+            old_paths_clone.stage_migrate_storage_dir(&new_dir_owned)
+        })
+        .await
+        .map_err(|e| CoreError::Other(format!("migration task failed: {e}")))??;
 
-        // Rebase any pre-existing system.qcow2 onto relative ../images/<backing> so absolute paths never break.
-        if migrated.system_disk().is_file()
-            && let (Some(qemu_img), Some(backing)) = (
-                migrated.qemu_img_binary(),
-                find_local_tier_image(&migrated, cfg.tier),
-            )
-            && let Some(fname) = backing.file_name().and_then(|n| n.to_str())
-        {
-            let sys_disk = migrated.system_disk();
-            let fname_owned = fname.to_string();
-            tokio::task::spawn_blocking(move || {
-                rebase_system_overlay_relative(&qemu_img, &sys_disk, &fname_owned)
-            })
-            .await
-            .map_err(|e| CoreError::DiskImageError(format!("rebase task failed: {e}")))??;
+        // Inspect existing backing-filename via qemu-img info before rebasing (and skip same-dir overlays).
+        if let Some(qemu_img) = migrated.qemu_img_binary() {
+            for vm_dir in migrated.all_instance_vm_dirs() {
+                let sys_disk = vm_dir.join("system.qcow2");
+                if !sys_disk.is_file() {
+                    continue;
+                }
+                let is_nested = vm_dir != migrated.vm_dir();
+                let qemu_img_clone = qemu_img.clone();
+                let disk_for_info = sys_disk.clone();
+                let actual_backing = tokio::task::spawn_blocking(move || {
+                    inspect_qcow2_backing_filename(&qemu_img_clone, &disk_for_info)
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(ref existing) = actual_backing
+                    && !existing.contains("images/")
+                    && !existing.contains("images\\")
+                {
+                    continue;
+                }
+
+                let backing_fname = actual_backing
+                    .and_then(|b| {
+                        Path::new(&b)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(ToOwned::to_owned)
+                    })
+                    .filter(|fname| migrated.images_dir().join(fname).is_file())
+                    .or_else(|| {
+                        let dir_name = vm_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("default");
+                        let matched_inst = if vm_dir == migrated.vm_dir() {
+                            cfg.instances.iter().find(|i| i.id == "default")
+                        } else {
+                            cfg.instances.iter().find(|i| i.id == dir_name)
+                        };
+                        let (distro, prebuilt_tier) = matched_inst
+                            .map(|i| {
+                                (
+                                    i.distro,
+                                    if i.legacy_prebuilt {
+                                        Some(i.tier)
+                                    } else {
+                                        None
+                                    },
+                                )
+                            })
+                            .unwrap_or((DistroId::Debian13, Some(cfg.tier)));
+                        find_local_distro_image(&migrated, distro, prebuilt_tier).and_then(|p| {
+                            p.file_name()
+                                .and_then(|s| s.to_str())
+                                .map(ToOwned::to_owned)
+                        })
+                    });
+
+                if let Some(fname_owned) = backing_fname {
+                    let qemu_img_clone = qemu_img.clone();
+                    tokio::task::spawn_blocking(move || {
+                        rebase_system_overlay_relative(
+                            &qemu_img_clone,
+                            &sys_disk,
+                            &fname_owned,
+                            is_nested,
+                        )
+                    })
+                    .await
+                    .map_err(|e| CoreError::DiskImageError(format!("rebase task failed: {e}")))??;
+                }
+            }
         }
 
-        cfg.storage_dir = migrated
+        let new_storage_str = migrated
             .custom_storage_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.save_config(&cfg)?;
+        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+            cfg_mut.storage_dir = new_storage_str;
+            Ok(())
+        })?;
+        let migrated_cleanup = migrated.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            old_paths.cleanup_migrated_storage_source(&migrated_cleanup)
+        })
+        .await;
         let _ = append_event(
             &self.base_paths,
             "info",
@@ -251,7 +790,7 @@ impl VmManager {
             "migrated storage directory",
             serde_json::json!({ "new_dir": new_dir.display().to_string() }),
         );
-        Ok(cfg)
+        Ok(saved)
     }
 
     /// Download an image tier from `images-manifest.json` with progress callback.
@@ -267,6 +806,9 @@ impl VmManager {
     where
         F: FnMut(crate::arch::DownloadProgress) + Send,
     {
+        let _life_guard = self.lifecycle_lock.lock().await;
+        let _inst_guard = self.acquire_transient_lock()?;
+
         let cfg = self.load_config()?;
         let paths = resolve_paths_with_config(&self.base_paths, &cfg);
         let manifest_file = manifest_path
@@ -280,7 +822,6 @@ impl VmManager {
             CoreError::DownloadError(format!("tier `{tier}` not found in manifest"))
         })?;
 
-        // Ensure required backing image (e.g. debian13-base for desktop tier) is fetched & verified first.
         if let Some(ref backing_filename) = entry.backing_file {
             let backing_entry = manifest
                 .images
@@ -299,8 +840,55 @@ impl VmManager {
             download_image(&paths, base_entry, &mut on_progress).await?;
         }
 
-        download_image(&paths, entry, &mut on_progress).await?;
-        Ok(get_image_status(&paths, cfg.tier))
+        let downloaded_path = download_image(&paths, entry, &mut on_progress).await?;
+
+        let mut returned_tier = cfg.tier;
+        if let Some(qemu_img) = paths.qemu_img_binary()
+            && !self
+                .read_runtime_state()
+                .map(|r| r.state.is_active())
+                .unwrap_or(false)
+        {
+            let inst = self.resolve_active_instance(&cfg);
+            if inst.legacy_prebuilt && inst.distro == DistroId::Debian13 {
+                let sys_disk = paths.instance_system_disk(&inst.id);
+                let home_disk = paths.instance_home_disk(&inst.id);
+                create_system_overlay(&qemu_img, &downloaded_path, &sys_disk, cfg.system_disk_gb)?;
+                create_home_disk(&qemu_img, &home_disk, cfg.home_disk_gb, false)?;
+                let inst_id_owned = inst.id.clone();
+                let updated = mutate_config(&self.base_paths, |updated_cfg| {
+                    if updated_cfg.instances.is_empty() {
+                        updated_cfg.instances.push(VmInstance {
+                            id: inst_id_owned.clone(),
+                            name: DistroId::Debian13.display_name().to_string(),
+                            distro: DistroId::Debian13,
+                            tier,
+                            toolkits: if tier == ImageTier::Desktop {
+                                vec![ToolkitId::NetCore, ToolkitId::PacketSec, ToolkitId::Desktop]
+                            } else {
+                                vec![ToolkitId::NetCore, ToolkitId::PacketSec]
+                            },
+                            vcpus: updated_cfg.vcpus,
+                            memory_mb: updated_cfg.memory_mb,
+                            provisioned: true,
+                            legacy_prebuilt: true,
+                            created_at: Utc::now().to_rfc3339(),
+                        });
+                        updated_cfg.active_instance_id = inst_id_owned;
+                    } else if let Some(active) = updated_cfg.active_instance_mut() {
+                        active.tier = tier;
+                        active.legacy_prebuilt = true;
+                        active.provisioned = true;
+                    }
+                    updated_cfg.tier = tier;
+                    updated_cfg.setup_completed = true;
+                    Ok(())
+                })?;
+                returned_tier = updated.tier;
+            }
+        }
+
+        Ok(get_image_status(&paths, returned_tier))
     }
 
     /// Import a local `.qcow2` file offline with mandatory SHA-256 verification against either
@@ -311,6 +899,7 @@ impl VmManager {
         source_file: &Path,
         expected_sha256: Option<&str>,
     ) -> CoreResult<(ImageStatusSnapshot, String)> {
+        let _inst_guard = self.acquire_transient_lock()?;
         let cfg = self.load_config()?;
         let paths = resolve_paths_with_config(&self.base_paths, &cfg);
 
@@ -343,9 +932,54 @@ impl VmManager {
             }
         };
 
-        let (_dst, actual_sha) =
+        let (dst, actual_sha) =
             import_local_image(&paths, source_file, &target_name, Some(expected))?;
-        Ok((get_image_status(&paths, cfg.tier), actual_sha))
+        let mut returned_tier = cfg.tier;
+        if let Some(qemu_img) = paths.qemu_img_binary()
+            && !self
+                .read_runtime_state()
+                .map(|r| r.state.is_active())
+                .unwrap_or(false)
+        {
+            let inst = self.resolve_active_instance(&cfg);
+            if inst.legacy_prebuilt && inst.distro == DistroId::Debian13 {
+                let sys_disk = paths.instance_system_disk(&inst.id);
+                let home_disk = paths.instance_home_disk(&inst.id);
+                create_system_overlay(&qemu_img, &dst, &sys_disk, cfg.system_disk_gb)?;
+                create_home_disk(&qemu_img, &home_disk, cfg.home_disk_gb, false)?;
+                let inst_id_owned = inst.id.clone();
+                let updated = mutate_config(&self.base_paths, |cfg_mut| {
+                    if cfg_mut.instances.is_empty() {
+                        cfg_mut.instances.push(VmInstance {
+                            id: inst_id_owned.clone(),
+                            name: DistroId::Debian13.display_name().to_string(),
+                            distro: DistroId::Debian13,
+                            tier,
+                            toolkits: if tier == ImageTier::Desktop {
+                                vec![ToolkitId::NetCore, ToolkitId::PacketSec, ToolkitId::Desktop]
+                            } else {
+                                vec![ToolkitId::NetCore, ToolkitId::PacketSec]
+                            },
+                            vcpus: cfg_mut.vcpus,
+                            memory_mb: cfg_mut.memory_mb,
+                            provisioned: true,
+                            legacy_prebuilt: true,
+                            created_at: Utc::now().to_rfc3339(),
+                        });
+                        cfg_mut.active_instance_id = inst_id_owned;
+                    } else if let Some(active) = cfg_mut.active_instance_mut() {
+                        active.tier = tier;
+                        active.legacy_prebuilt = true;
+                        active.provisioned = true;
+                    }
+                    cfg_mut.tier = tier;
+                    cfg_mut.setup_completed = true;
+                    Ok(())
+                })?;
+                returned_tier = updated.tier;
+            }
+        }
+        Ok((get_image_status(&paths, returned_tier), actual_sha))
     }
 
     /// Backwards-compatible offline image import returning `ImageStatusSnapshot`.
@@ -409,13 +1043,16 @@ impl VmManager {
             check_host_port_available(rule.protocol, &rule.bind_addr, rule.host_port)?;
         }
 
-        upsert_port_forward(&mut cfg, rule, confirm_lan_exposure)?;
-        self.save_config(&cfg)?;
+        upsert_port_forward(&mut cfg, rule.clone(), confirm_lan_exposure)?;
+        let rule_clone = rule;
+        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+            upsert_port_forward(cfg_mut, rule_clone, confirm_lan_exposure)
+        })?;
 
         if rt.state == VmState::Running {
-            let paths = resolve_paths_with_config(&self.base_paths, &cfg);
+            let paths = resolve_paths_with_config(&self.base_paths, &saved);
             let mut updated_rt = rt;
-            updated_rt.active_forwards = cfg
+            updated_rt.active_forwards = saved
                 .port_forwards
                 .iter()
                 .filter(|r| r.enabled)
@@ -424,12 +1061,12 @@ impl VmManager {
             let _ = self.persist_runtime_state(&paths, &updated_rt);
         }
 
-        Ok(cfg.port_forwards)
+        Ok(saved.port_forwards)
     }
 
     /// Remove a port forwarding rule by ID: removes live via QMP if running, and updates `config.json`.
     pub async fn remove_port_forward(&self, id: &str) -> CoreResult<Vec<PortForwardRule>> {
-        let mut cfg = self.load_config()?;
+        let cfg = self.load_config()?;
         let Some(rule) = cfg.port_forwards.iter().find(|r| r.id == id).cloned() else {
             return Ok(cfg.port_forwards);
         };
@@ -439,13 +1076,16 @@ impl VmManager {
             self.apply_qmp_hostfwd_remove(&rt, &rule).await?;
         }
 
-        remove_config_pf(&mut cfg, id);
-        self.save_config(&cfg)?;
+        let id_owned = id.to_string();
+        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+            remove_config_pf(cfg_mut, &id_owned);
+            Ok(())
+        })?;
 
         if rt.state == VmState::Running {
-            let paths = resolve_paths_with_config(&self.base_paths, &cfg);
+            let paths = resolve_paths_with_config(&self.base_paths, &saved);
             let mut updated_rt = rt;
-            updated_rt.active_forwards = cfg
+            updated_rt.active_forwards = saved
                 .port_forwards
                 .iter()
                 .filter(|r| r.enabled)
@@ -454,7 +1094,7 @@ impl VmManager {
             let _ = self.persist_runtime_state(&paths, &updated_rt);
         }
 
-        Ok(cfg.port_forwards)
+        Ok(saved.port_forwards)
     }
 
     /// Toggle a port forwarding rule's enabled flag live via QMP when running.
@@ -463,7 +1103,7 @@ impl VmManager {
         id: &str,
         enabled: bool,
     ) -> CoreResult<Vec<PortForwardRule>> {
-        let mut cfg = self.load_config()?;
+        let cfg = self.load_config()?;
         let idx = cfg
             .port_forwards
             .iter()
@@ -478,18 +1118,31 @@ impl VmManager {
         let rt = self.read_runtime_state()?;
         if rt.state == VmState::Running {
             if enabled {
+                check_host_port_available(
+                    rule_clone.protocol,
+                    &rule_clone.bind_addr,
+                    rule_clone.host_port,
+                )?;
                 self.apply_qmp_hostfwd_add(&rt, &rule_clone).await?;
             } else {
                 self.apply_qmp_hostfwd_remove(&rt, &rule_clone).await?;
             }
         }
-        cfg.port_forwards[idx].enabled = enabled;
-        self.save_config(&cfg)?;
+        let id_owned = id.to_string();
+        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+            let Some(item) = cfg_mut.port_forwards.iter_mut().find(|r| r.id == id_owned) else {
+                return Err(CoreError::ConfigError(format!(
+                    "port forward `{id_owned}` not found"
+                )));
+            };
+            item.enabled = enabled;
+            Ok(())
+        })?;
 
         if rt.state == VmState::Running {
-            let paths = resolve_paths_with_config(&self.base_paths, &cfg);
+            let paths = resolve_paths_with_config(&self.base_paths, &saved);
             let mut updated_rt = rt;
-            updated_rt.active_forwards = cfg
+            updated_rt.active_forwards = saved
                 .port_forwards
                 .iter()
                 .filter(|r| r.enabled)
@@ -498,7 +1151,7 @@ impl VmManager {
             let _ = self.persist_runtime_state(&paths, &updated_rt);
         }
 
-        Ok(cfg.port_forwards)
+        Ok(saved.port_forwards)
     }
 
     /// Export a sanitized diagnostic zip archive.
@@ -526,6 +1179,7 @@ impl VmManager {
         validate_config(&cfg)?;
         let paths = resolve_paths_with_config(&self.base_paths, &cfg);
         paths.ensure_dirs()?;
+        let inst = self.resolve_active_instance(&cfg);
 
         let current = self.status().await?;
         if current.state == VmState::Running {
@@ -550,59 +1204,78 @@ impl VmManager {
             .qemu_img_binary()
             .ok_or_else(|| CoreError::DiskImageError("qemu-img binary not found".into()))?;
 
-        let backing_image = find_local_tier_image(&paths, cfg.tier).ok_or_else(|| {
+        let backing_image = find_local_distro_image(
+            &paths,
+            inst.distro,
+            if inst.legacy_prebuilt {
+                Some(inst.tier)
+            } else {
+                None
+            },
+        )
+        .ok_or_else(|| {
             CoreError::DiskImageError(format!(
-                "no local `{}` qcow2 image found in {}; run `ntscvm image fetch` or `import` first",
-                cfg.tier,
+                "no local `{}` qcow2 image found in {}; run setup or `ntscvm image fetch` first",
+                inst.distro,
                 paths.images_dir().display()
             ))
         })?;
 
-        if !paths.system_disk().is_file() {
-            create_system_overlay(
-                &qemu_img,
-                &backing_image,
-                &paths.system_disk(),
-                cfg.system_disk_gb,
-            )?;
+        let sys_disk = paths.instance_system_disk(&inst.id);
+        let home_disk = paths.instance_home_disk(&inst.id);
+        let pid_file = paths.instance_qemu_pid_file(&inst.id);
+        let serial_log = paths.instance_serial_log_file(&inst.id);
+
+        if !sys_disk.is_file() {
+            create_system_overlay(&qemu_img, &backing_image, &sys_disk, cfg.system_disk_gb)?;
         }
-        if !paths.home_disk().is_file() {
-            create_home_disk(&qemu_img, &paths.home_disk(), cfg.home_disk_gb, false)?;
+        if !home_disk.is_file() {
+            create_home_disk(&qemu_img, &home_disk, cfg.home_disk_gb, false)?;
         }
-        if paths.qemu_pid_file().is_file() {
-            let _ = check_disk_image(&qemu_img, &paths.system_disk());
-            let _ = check_disk_image(&qemu_img, &paths.home_disk());
-            let _ = fs::remove_file(paths.qemu_pid_file());
+        if pid_file.is_file() {
+            let _ = check_disk_image(&qemu_img, &sys_disk);
+            let _ = check_disk_image(&qemu_img, &home_disk);
+            let _ = fs::remove_file(&pid_file);
         }
 
-        let qmp_port = allocate_ephemeral_port(Protocol::Tcp, "127.0.0.1")?;
-        let agent_port = allocate_ephemeral_port(Protocol::Tcp, "127.0.0.1")?;
-        let ssh_port = allocate_ephemeral_port(Protocol::Tcp, "127.0.0.1")?;
-        let novnc_port = if cfg.tier == ImageTier::Desktop {
-            Some(allocate_ephemeral_port(Protocol::Tcp, "127.0.0.1")?)
-        } else {
-            None
-        };
-        let rdp_port = if cfg.tier == ImageTier::Desktop {
-            Some(allocate_ephemeral_port(Protocol::Tcp, "127.0.0.1")?)
-        } else {
-            None
-        };
+        let excluded_ports: Vec<u16> = cfg
+            .port_forwards
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.host_port)
+            .collect();
+        let eph = allocate_distinct_ephemeral_ports("127.0.0.1", 5, &excluded_ports)?;
+        let qmp_port = eph[0];
+        let agent_port = eph[1];
+        let ssh_port = eph[2];
+        // Always allocate noVNC + RDP forwards so live post-boot Desktop toolkit installs work without reboot.
+        let novnc_port = Some(eph[3]);
+        let rdp_port = Some(eph[4]);
 
         let agent_token = generate_agent_token();
-        let ssh_pub = ensure_ssh_keypair(&paths)?;
+        let secrets = load_or_create_secrets(&paths)?;
+        let ssh_pub_keys = collect_ssh_public_keys(
+            &paths,
+            cfg.import_host_ssh_keys,
+            &cfg.custom_ssh_public_keys,
+        )?;
         write_ssh_config(&paths, ssh_port)?;
 
         let fw_cfg = FwCfgPayload {
             schema_version: 1,
             agent_token: agent_token.clone(),
-            ssh_public_keys: vec![ssh_pub],
+            ssh_public_keys: ssh_pub_keys,
             hostname: "ntscvm".into(),
             desktop_mode: cfg.default_desktop_mode,
             host_proxy_port: cfg.host_proxy_port,
             auto_apt_mirror: cfg.apt_mirror == "auto",
+            vnc_password: Some(secrets.vnc_password),
+            rdp_password: Some(secrets.rdp_password),
+            distro: inst.distro,
         };
-        let fw_cfg_path = write_fw_cfg(&paths, &fw_cfg)?;
+        let fw_cfg_path = paths.instance_fw_cfg_file(&inst.id);
+        atomic_write_json(&fw_cfg_path, &fw_cfg)?;
+        restrict_file_to_current_user(&fw_cfg_path);
 
         let mut initial_forwards = vec![PortForwardRule {
             id: "sys-ssh".into(),
@@ -642,24 +1315,33 @@ impl VmManager {
         let mut applied_user_forwards = Vec::new();
         for rule in &cfg.port_forwards {
             if rule.enabled
-                && validate_bind_addr(&rule.bind_addr).is_ok()
-                && check_host_port_available(rule.protocol, &rule.bind_addr, rule.host_port).is_ok()
+                && let Ok(ip) = validate_bind_addr(&rule.bind_addr)
             {
-                initial_forwards.push(rule.clone());
-                applied_user_forwards.push(rule.clone());
+                let mut normalized = rule.clone();
+                normalized.bind_addr = ip.to_string();
+                if check_host_port_available(
+                    normalized.protocol,
+                    &normalized.bind_addr,
+                    normalized.host_port,
+                )
+                .is_ok()
+                {
+                    initial_forwards.push(normalized.clone());
+                    applied_user_forwards.push(normalized);
+                }
             }
         }
 
         let active_accel = cfg.accel.resolve(doctor.whpx_available);
         let spec = QemuLaunchSpec {
             accel: active_accel,
-            vcpus: cfg.vcpus,
-            memory_mb: cfg.memory_mb,
-            system_disk: paths.system_disk(),
-            home_disk: paths.home_disk(),
+            vcpus: inst.vcpus,
+            memory_mb: inst.memory_mb,
+            system_disk: sys_disk,
+            home_disk,
             fw_cfg_path,
-            serial_log: paths.serial_log_file(),
-            pid_file: paths.qemu_pid_file(),
+            serial_log,
+            pid_file,
             qmp_port,
             agent_port,
             initial_forwards,
@@ -669,7 +1351,9 @@ impl VmManager {
 
         let mut starting_state = RuntimeState {
             state: VmState::Starting,
-            tier: cfg.tier,
+            instance_id: inst.id.clone(),
+            distro: inst.distro,
+            tier: inst.tier,
             accel: active_accel,
             qemu_pid: None,
             agent_port: Some(agent_port),
@@ -680,6 +1364,7 @@ impl VmManager {
             qmp_port: Some(qmp_port),
             started_at: Some(Utc::now().to_rfc3339()),
             error_message: None,
+            provisioning_stage: None,
             active_forwards: applied_user_forwards,
         };
         self.persist_runtime_state(&paths, &starting_state)?;
@@ -793,8 +1478,13 @@ impl VmManager {
     }
 
     fn record_boot_failure(&self, paths: &AppPaths, rt: &mut RuntimeState, msg: String) {
-        let _ = fs::remove_file(paths.fw_cfg_file());
-        let _ = fs::remove_file(paths.qemu_pid_file());
+        let id = if rt.instance_id.is_empty() {
+            "default"
+        } else {
+            rt.instance_id.as_str()
+        };
+        let _ = fs::remove_file(paths.instance_fw_cfg_file(id));
+        let _ = fs::remove_file(paths.instance_qemu_pid_file(id));
         rt.state = VmState::Error;
         rt.qemu_pid = None;
         rt.agent_token = None;
@@ -878,6 +1568,12 @@ impl VmLifecycle for VmManager {
         }
 
         if died {
+            let id = if rt.instance_id.is_empty() {
+                "default"
+            } else {
+                rt.instance_id.as_str()
+            }
+            .to_string();
             rt.state = VmState::Stopped;
             rt.qemu_pid = None;
             rt.agent_token = None;
@@ -887,8 +1583,8 @@ impl VmLifecycle for VmManager {
             rt.novnc_port = None;
             rt.rdp_port = None;
             if let Ok(paths) = self.effective_paths() {
-                let _ = fs::remove_file(paths.fw_cfg_file());
-                let _ = fs::remove_file(paths.qemu_pid_file());
+                let _ = fs::remove_file(paths.instance_fw_cfg_file(&id));
+                let _ = fs::remove_file(paths.instance_qemu_pid_file(&id));
                 let _ = self.persist_runtime_state(&paths, &rt);
             }
         }
@@ -915,42 +1611,45 @@ impl VmLifecycle for VmManager {
         rt.state = VmState::Stopping;
         self.persist_runtime_state(&paths, &rt)?;
 
-        // 1. Send QMP system_powerdown for graceful Linux ACPI shutdown
-        let mut session = self.session.lock().await;
-        if let Some(ref qmp) = session.qmp
+        // Extract child/job/qmp out of `self.session` before long shutdown waits so UI status() polls never stall.
+        let (mut qmp_opt, child_opt, job_opt) = {
+            let mut session = self.session.lock().await;
+            session.last_net_sample = None;
+            (session.qmp.take(), session.child.take(), session.job.take())
+        };
+
+        if let Some(ref qmp) = qmp_opt
             && qmp.state().await != QmpSessionState::Ready
         {
-            session.qmp = None;
+            qmp_opt = None;
         }
-        if session.qmp.is_none()
+        if qmp_opt.is_none()
             && let Some(qmp_port) = rt.qmp_port
         {
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
             if let Ok(client) = QmpClient::connect(addr, DEFAULT_QMP_COMMAND_TIMEOUT).await {
-                session.qmp = Some(client);
+                qmp_opt = Some(client);
             }
         }
 
-        if let Some(ref qmp) = session.qmp {
+        if let Some(ref qmp) = qmp_opt {
             let _ = qmp.system_powerdown().await;
         }
 
         // 2. Wait up to 25 seconds for QEMU process exit
-        if let Some(mut child) = session.child.take() {
+        if let Some(mut child) = child_opt {
             let exited = tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, child.wait()).await;
             if exited.is_err() {
-                // 3. Fallback to QMP quit + JobObject terminate
-                if let Some(ref qmp) = session.qmp {
+                if let Some(ref qmp) = qmp_opt {
                     let _ = qmp.quit().await;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-                if let Some(ref job) = session.job {
+                if let Some(ref job) = job_opt {
                     let _ = job.terminate(1);
                 }
                 let _ = child.kill().await;
             }
         } else {
-            // Detached CLI stop: poll real PID liveness up to 25s, then QMP quit, then OS terminate.
             let deadline = Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
             let mut exited = detached_pid.is_none_or(|pid| !is_pid_alive(pid));
             while !exited && Instant::now() < deadline {
@@ -963,7 +1662,7 @@ impl VmLifecycle for VmManager {
                 }
             }
             if !exited {
-                if let Some(ref qmp) = session.qmp {
+                if let Some(ref qmp) = qmp_opt {
                     let _ = qmp.quit().await;
                 }
                 let quit_deadline = Instant::now() + Duration::from_secs(3);
@@ -980,14 +1679,15 @@ impl VmLifecycle for VmManager {
             }
         }
 
-        session.child = None;
-        session.job = None;
-        session.qmp = None;
-        session.last_net_sample = None;
-
         // Clean up ephemeral secrets and runtime ports
-        let _ = fs::remove_file(paths.fw_cfg_file());
-        let _ = fs::remove_file(paths.qemu_pid_file());
+        let id = if rt.instance_id.is_empty() {
+            "default"
+        } else {
+            rt.instance_id.as_str()
+        }
+        .to_string();
+        let _ = fs::remove_file(paths.instance_fw_cfg_file(&id));
+        let _ = fs::remove_file(paths.instance_qemu_pid_file(&id));
         rt.state = VmState::Stopped;
         rt.qemu_pid = None;
         rt.agent_token = None;
@@ -1016,8 +1716,8 @@ impl VmLifecycle for VmManager {
     }
 
     async fn reset(&self, mode: ResetMode) -> CoreResult<RuntimeState> {
-        // Stop running VM before UpgradeDesktop (stop acquires its own lifecycle_lock).
-        if mode == ResetMode::UpgradeDesktop {
+        // Auto-stop running VM gracefully before resetting disks (prevents locked-file errors).
+        {
             let pre_rt = self.status().await?;
             if pre_rt.state.is_active() {
                 self.stop().await?;
@@ -1027,9 +1727,10 @@ impl VmLifecycle for VmManager {
         let _life_guard = self.lifecycle_lock.lock().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
-        let mut cfg = self.load_config()?;
+        let cfg = self.load_config()?;
         let paths = resolve_paths_with_config(&self.base_paths, &cfg);
         let mut rt = self.status().await?;
+        let inst = self.resolve_active_instance(&cfg);
 
         if rt.state.is_active() {
             return Err(CoreError::InvalidStateTransition {
@@ -1039,42 +1740,98 @@ impl VmLifecycle for VmManager {
             });
         }
 
+        if !inst.legacy_prebuilt && mode == ResetMode::UpgradeDesktop {
+            return Err(CoreError::ConfigError(
+                "Cloud instances install desktop packages via `ntscvm pkg install desktop` or the Toolkits UI instead of image reset"
+                    .into(),
+            ));
+        }
+
         let target_tier = match mode {
             ResetMode::UpgradeDesktop => ImageTier::Desktop,
-            ResetMode::SystemOnly | ResetMode::Factory => cfg.tier,
+            ResetMode::SystemOnly | ResetMode::Factory => inst.tier,
         };
 
-        let backing_image = find_local_tier_image(&paths, target_tier).ok_or_else(|| {
-            CoreError::DiskImageError(format!(
-                "backing image for tier `{target_tier}` not found in {}",
-                paths.images_dir().display()
-            ))
-        })?;
         let qemu_img = paths
             .qemu_img_binary()
             .ok_or_else(|| CoreError::DiskImageError("qemu-img binary not found".into()))?;
 
-        rt.state = VmState::Resetting;
-        self.persist_runtime_state(&paths, &rt)?;
+        let sys_disk = paths.instance_system_disk(&inst.id);
+        let home_disk = paths.instance_home_disk(&inst.id);
+        let prov_base = paths.instance_provisioned_base_disk(&inst.id);
 
-        reset_disks(
-            &paths,
-            &qemu_img,
-            &backing_image,
-            cfg.system_disk_gb,
-            cfg.home_disk_gb,
-            mode,
-        )?;
+        if inst.legacy_prebuilt {
+            let backing_image = find_local_distro_image(&paths, inst.distro, Some(target_tier))
+                .ok_or_else(|| {
+                    CoreError::DiskImageError(format!(
+                        "backing image for `{}` tier `{target_tier}` not found in {}",
+                        inst.distro,
+                        paths.images_dir().display()
+                    ))
+                })?;
+            rt.state = VmState::Resetting;
+            self.persist_runtime_state(&paths, &rt)?;
+            match mode {
+                ResetMode::SystemOnly | ResetMode::UpgradeDesktop => {
+                    create_system_overlay(
+                        &qemu_img,
+                        &backing_image,
+                        &sys_disk,
+                        cfg.system_disk_gb,
+                    )?;
+                    create_home_disk(&qemu_img, &home_disk, cfg.home_disk_gb, false)?;
+                }
+                ResetMode::Factory => {
+                    create_system_overlay(
+                        &qemu_img,
+                        &backing_image,
+                        &sys_disk,
+                        cfg.system_disk_gb,
+                    )?;
+                    create_home_disk(&qemu_img, &home_disk, cfg.home_disk_gb, true)?;
+                }
+            }
+        } else {
+            if !prov_base.is_file() {
+                return Err(CoreError::DiskImageError(format!(
+                    "provisioned-base.qcow2 missing for cloud instance `{}`; recreate the instance via Wizard/CLI instead of resetting onto raw cloud image",
+                    inst.id
+                )));
+            }
+            rt.state = VmState::Resetting;
+            self.persist_runtime_state(&paths, &rt)?;
+            create_local_qcow2_overlay(
+                &qemu_img,
+                "provisioned-base.qcow2",
+                &sys_disk,
+                cfg.system_disk_gb,
+            )?;
+            create_home_disk(
+                &qemu_img,
+                &home_disk,
+                cfg.home_disk_gb,
+                mode == ResetMode::Factory,
+            )?;
+        }
 
         if mode == ResetMode::UpgradeDesktop {
-            cfg.tier = ImageTier::Desktop;
-            if cfg.vcpus < ImageTier::Desktop.default_vcpus() {
-                cfg.vcpus = ImageTier::Desktop.default_vcpus();
-            }
-            if cfg.memory_mb < ImageTier::Desktop.default_memory_mb() {
-                cfg.memory_mb = ImageTier::Desktop.default_memory_mb();
-            }
-            self.save_config(&cfg)?;
+            let new_vcpus = cfg.vcpus.max(ImageTier::Desktop.default_vcpus());
+            let new_mem = cfg.memory_mb.max(ImageTier::Desktop.default_memory_mb());
+            let inst_id_owned = inst.id.clone();
+            mutate_config(&self.base_paths, |cfg_mut| {
+                cfg_mut.tier = ImageTier::Desktop;
+                cfg_mut.vcpus = new_vcpus;
+                cfg_mut.memory_mb = new_mem;
+                if let Some(active) = cfg_mut.instances.iter_mut().find(|i| i.id == inst_id_owned) {
+                    active.tier = ImageTier::Desktop;
+                    if !active.toolkits.contains(&ToolkitId::Desktop) {
+                        active.toolkits.push(ToolkitId::Desktop);
+                    }
+                    active.vcpus = new_vcpus;
+                    active.memory_mb = new_mem;
+                }
+                Ok(())
+            })?;
             rt.tier = ImageTier::Desktop;
         }
 
@@ -1099,6 +1856,19 @@ impl VmLifecycle for VmManager {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
+fn is_qemu_process_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+    path.ends_with("qemu-system-x86_64.exe") || path.ends_with("qemu-system-x86_64")
+}
+
+#[cfg(windows)]
 fn is_pid_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
@@ -1111,10 +1881,11 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     let mut exit_code: u32 = 0;
     let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    let is_qemu = ok != 0 && exit_code == STILL_ACTIVE as u32 && is_qemu_process_handle(handle);
     unsafe {
         CloseHandle(handle);
     }
-    ok != 0 && exit_code == STILL_ACTIVE as u32
+    is_qemu
 }
 
 #[cfg(not(windows))]
@@ -1125,12 +1896,22 @@ fn is_pid_alive(_pid: u32) -> bool {
 #[cfg(windows)]
 fn terminate_pid(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    };
 
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            0,
+            pid,
+        )
+    };
     if handle != 0 {
         unsafe {
-            TerminateProcess(handle, 1);
+            if is_qemu_process_handle(handle) {
+                TerminateProcess(handle, 1);
+            }
             CloseHandle(handle);
         }
     }
@@ -1166,5 +1947,57 @@ mod tests {
 
         // agent_client must refuse to connect when VM is stopped
         assert!(mgr.agent_client().is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_instance_switch_and_delete_isolates_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+
+        let cfg = VmConfig {
+            active_instance_id: "inst-a".into(),
+            setup_completed: true,
+            instances: vec![
+                VmInstance {
+                    id: "inst-a".into(),
+                    name: "Debian Lab".into(),
+                    distro: DistroId::Debian13,
+                    tier: ImageTier::Base,
+                    toolkits: vec![ToolkitId::NetCore],
+                    vcpus: 2,
+                    memory_mb: 1536,
+                    provisioned: true,
+                    legacy_prebuilt: false,
+                    created_at: String::new(),
+                },
+                VmInstance {
+                    id: "inst-b".into(),
+                    name: "Ubuntu Lab".into(),
+                    distro: DistroId::Ubuntu2404,
+                    tier: ImageTier::Desktop,
+                    toolkits: vec![ToolkitId::NetCore, ToolkitId::Desktop],
+                    vcpus: 4,
+                    memory_mb: 3072,
+                    provisioned: true,
+                    legacy_prebuilt: false,
+                    created_at: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        save_config(&paths, &cfg).unwrap();
+        fs::create_dir_all(paths.instance_vm_dir("inst-b")).unwrap();
+        fs::write(paths.instance_home_disk("inst-b"), b"ubuntu-home").unwrap();
+
+        let mgr = VmManager::new(paths.clone());
+        let switched = mgr.switch_instance("inst-b").await.unwrap();
+        assert_eq!(switched.active_instance_id, "inst-b");
+        assert_eq!(switched.vcpus, 4);
+        assert_eq!(switched.tier, ImageTier::Desktop);
+
+        let after_del = mgr.delete_instance("inst-b").await.unwrap();
+        assert_eq!(after_del.active_instance_id, "inst-a");
+        assert!(!paths.instance_vm_dir("inst-b").exists());
     }
 }

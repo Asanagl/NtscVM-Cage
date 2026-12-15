@@ -12,6 +12,7 @@ pub mod job_object;
 pub mod lock;
 pub mod manager;
 pub mod paths;
+pub mod provisioner;
 pub mod qemu;
 pub mod qmp;
 pub mod secrets;

@@ -3,8 +3,15 @@ import { initReactI18next } from 'react-i18next';
 import { zhCN } from './zh-CN';
 import { enUS } from './en-US';
 
-const savedLang =
-  typeof window !== 'undefined' ? window.localStorage.getItem('ntscvm_lang') : null;
+function safeGetLang(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem('ntscvm_lang') : null;
+  } catch {
+    return null;
+  }
+}
+
+const savedLang = safeGetLang();
 
 i18n.use(initReactI18next).init({
   resources: {
@@ -20,8 +27,12 @@ i18n.use(initReactI18next).init({
 
 export function setAppLanguage(lang: 'zh-CN' | 'en-US') {
   i18n.changeLanguage(lang);
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem('ntscvm_lang', lang);
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('ntscvm_lang', lang);
+    }
+  } catch {
+    // ignore storage restriction
   }
 }
 

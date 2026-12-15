@@ -38,10 +38,10 @@ pub fn append_event(
         timestamp: Utc::now().to_rfc3339(),
         level: level.to_string(),
         category: category.to_string(),
-        message: message.to_string(),
+        message: sanitize_text(message),
         details,
     };
-    let line = serde_json::to_string(&event)?;
+    let line = sanitize_text(&serde_json::to_string(&event)?);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -112,6 +112,34 @@ fn collect_active_secret_literals(paths: &AppPaths) -> Vec<String> {
             secrets.push(store.rdp_password);
         }
     }
+    for vm_dir in paths.all_instance_vm_dirs_any() {
+        let rt_file = vm_dir.join("runtime.json");
+        if let Ok(raw) = fs::read_to_string(&rt_file)
+            && let Ok(rt) = serde_json::from_str::<RuntimeState>(&raw)
+            && let Some(tok) = rt.agent_token
+            && !tok.is_empty()
+        {
+            secrets.push(tok);
+        }
+        let fw_file = vm_dir.join("fw_cfg.json");
+        if let Ok(raw) = fs::read_to_string(&fw_file)
+            && let Ok(fw) = serde_json::from_str::<FwCfgPayload>(&raw)
+        {
+            if !fw.agent_token.is_empty() {
+                secrets.push(fw.agent_token);
+            }
+            if let Some(p) = fw.vnc_password
+                && !p.is_empty()
+            {
+                secrets.push(p);
+            }
+            if let Some(p) = fw.rdp_password
+                && !p.is_empty()
+            {
+                secrets.push(p);
+            }
+        }
+    }
     if let Ok(raw) = fs::read_to_string(paths.runtime_state_file())
         && let Ok(rt) = serde_json::from_str::<RuntimeState>(&raw)
         && let Some(tok) = rt.agent_token
@@ -170,6 +198,7 @@ pub fn export_diagnostic_bundle(
         zip.write_all(sanitize_with_literals(&raw, &secret_literals).as_bytes())?;
     }
 
+    let mut bundled_runtime_paths = std::collections::HashSet::new();
     if paths.runtime_state_file().is_file() {
         let raw = fs::read_to_string(paths.runtime_state_file())?;
         let base_json = match serde_json::from_str::<RuntimeState>(&raw) {
@@ -180,6 +209,7 @@ pub fn export_diagnostic_bundle(
         zip.start_file("runtime.json", options)
             .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
         zip.write_all(sanitized_json.as_bytes())?;
+        bundled_runtime_paths.insert(paths.runtime_state_file());
     }
 
     if paths.events_log_file().is_file() {
@@ -189,24 +219,57 @@ pub fn export_diagnostic_bundle(
         zip.write_all(sanitize_with_literals(&raw, &secret_literals).as_bytes())?;
     }
 
+    const MAX_SERIAL_BYTES: usize = 512 * 1024;
     if paths.serial_log_file().is_file() {
-        let bytes = fs::read(paths.serial_log_file())?;
-        const MAX_SERIAL_BYTES: usize = 512 * 1024;
-        let slice = if bytes.len() > MAX_SERIAL_BYTES {
-            &bytes[bytes.len() - MAX_SERIAL_BYTES..]
-        } else {
-            &bytes[..]
-        };
-        let text = String::from_utf8_lossy(slice);
+        let text = read_tail_lossy(&paths.serial_log_file(), MAX_SERIAL_BYTES)?;
         zip.start_file("vm/serial.log", options)
             .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
         zip.write_all(sanitize_with_literals(&text, &secret_literals).as_bytes())?;
+        bundled_runtime_paths.insert(paths.serial_log_file());
+    }
+
+    for vm_dir in paths.all_instance_vm_dirs_any() {
+        let label = vm_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("instance");
+        let rt_file = vm_dir.join("runtime.json");
+        if rt_file.is_file() && !bundled_runtime_paths.contains(&rt_file) {
+            let raw = fs::read_to_string(&rt_file)?;
+            let base_json = match serde_json::from_str::<RuntimeState>(&raw) {
+                Ok(rt) => serde_json::to_string_pretty(&rt.sanitized())?,
+                Err(_) => raw,
+            };
+            let sanitized_json = sanitize_with_literals(&base_json, &secret_literals);
+            zip.start_file(format!("vm/{label}/runtime.json"), options)
+                .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
+            zip.write_all(sanitized_json.as_bytes())?;
+        }
+        let slog = vm_dir.join("serial.log");
+        if slog.is_file() && !bundled_runtime_paths.contains(&slog) {
+            let text = read_tail_lossy(&slog, MAX_SERIAL_BYTES)?;
+            zip.start_file(format!("vm/{label}/serial.log"), options)
+                .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
+            zip.write_all(sanitize_with_literals(&text, &secret_literals).as_bytes())?;
+        }
     }
 
     zip.finish()
         .map_err(|e| CoreError::Other(format!("zip finish error: {e}")))?;
 
     Ok(dest_zip.to_string_lossy().into_owned())
+}
+
+fn read_tail_lossy(path: &Path, max_bytes: usize) -> CoreResult<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes as u64 {
+        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes as u64) as usize);
+    file.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]

@@ -1,17 +1,25 @@
 import type {
   AppSnapshot,
+  DesktopCredentials,
   DesktopMode,
+  DistroId,
   DoctorReport,
   DownloadProgress,
   FileEntry,
   HealthSnapshot,
   HostMetrics,
   ImageTier,
+  InstallDriveInfo,
   MirrorProbe,
+  PackageCatalogResponse,
+  PackageInstallResponse,
   PortForwardRule,
   Protocol,
   RuntimeState,
+  SshSettingsResult,
+  ToolkitId,
   VmConfig,
+  VmInstance,
 } from './types';
 
 declare global {
@@ -36,6 +44,19 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 const DISM_WHPX_CMD =
   'dism /online /enable-feature /featurename:HypervisorPlatform /all /norestart';
 
+const DEFAULT_INSTANCE: VmInstance = {
+  id: 'default',
+  name: 'Debian 13',
+  distro: 'debian13',
+  tier: 'base',
+  toolkits: ['net_core', 'packet_sec'],
+  vcpus: 2,
+  memory_mb: 1536,
+  provisioned: true,
+  legacy_prebuilt: true,
+  created_at: '2026-12-15T00:00:00Z',
+};
+
 let mockConfig: VmConfig = {
   tier: 'base',
   vcpus: 2,
@@ -44,6 +65,10 @@ let mockConfig: VmConfig = {
   storage_dir: 'C:\\Users\\Student\\.ntscvm-cage',
   apt_mirror: 'https://mirrors.ustc.edu.cn/debian',
   host_proxy_port: null,
+  active_instance_id: 'default',
+  instances: [{ ...DEFAULT_INSTANCE }],
+  import_host_ssh_keys: true,
+  custom_ssh_public_keys: [],
   port_forwards: [
     {
       id: 'pf-http-8080',
@@ -70,6 +95,8 @@ let mockConfig: VmConfig = {
 
 let mockRuntime: RuntimeState = {
   state: 'Running',
+  instance_id: 'default',
+  distro: 'debian13',
   tier: 'base',
   accel: 'whpx',
   agent_port: 17700,
@@ -82,8 +109,20 @@ let mockRuntime: RuntimeState = {
   error_message: null,
 };
 
-// Windows host comparison mock: "OS & other apps" baseline drifts slightly, QEMU share
-// tracks the guest's CPU/RAM while Running and drops to zero when Stopped.
+let mockInstallDrive: InstallDriveInfo = {
+  exe_path: 'C:\\Users\\Student\\AppData\\Local\\Programs\\NtscVM-Cage\\NtscVM-Cage.exe',
+  exe_drive: 'C:',
+  system_drive: 'C:',
+  on_system_drive: true,
+  storage_drive: 'C:',
+};
+
+let mockHostSshKeys: string[] = [
+  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostUserDemoKey123456 student@windows-pc',
+];
+
+let mockInstalledToolkits = new Set<string>(['net_core', 'packet_sec']);
+
 const MOCK_HOST_CORES = 16;
 const MOCK_HOST_RAM_MB = 32_768;
 let mockHostOverride: Partial<HostMetrics> | null = null;
@@ -96,7 +135,6 @@ function buildMockHostMetrics(): HostMetrics {
   const running = mockRuntime.state === 'Running';
   const otherCpu = 18 + Math.random() * 8;
   const otherRamMb = Math.round(10_400 + Math.random() * 400);
-  // Guest CPU% is relative to its vCPUs; scale onto the host's logical cores + emulator overhead.
   const qemuCpu = running
     ? Math.min(100, (mockHealth.cpu_percent * mockConfig.vcpus) / MOCK_HOST_CORES + 0.8)
     : 0;
@@ -130,6 +168,8 @@ let mockHealth: HealthSnapshot = {
   desktop_running: false,
   capture_active: false,
   capture_file: null,
+  primary_interface: 'eth0',
+  distro: 'debian13',
   listening_ports: [
     { protocol: 'tcp', port: 22, process_name: 'sshd', pid: 412, bind_addr: '0.0.0.0' },
     { protocol: 'tcp', port: 80, process_name: 'nginx', pid: 618, bind_addr: '0.0.0.0' },
@@ -138,7 +178,7 @@ let mockHealth: HealthSnapshot = {
   ],
 };
 
-const mockFilesMap: Record<string, FileEntry[]> = {
+const INITIAL_MOCK_FILES: Record<string, FileEntry[]> = {
   '/home/ntsc': [
     { name: 'captures', path: '/home/ntsc/captures', is_dir: true, size: 4096, modified: '2026-12-07 19:20' },
     { name: 'scripts', path: '/home/ntsc/scripts', is_dir: true, size: 4096, modified: '2026-12-07 18:10' },
@@ -154,8 +194,31 @@ const mockFilesMap: Record<string, FileEntry[]> = {
   ],
 };
 
-export function resetMockState(overrides?: Partial<{ config: Partial<VmConfig>; runtime: Partial<RuntimeState>; health: Partial<HealthSnapshot>; host: Partial<HostMetrics> | null }>) {
+let mockFilesMap: Record<string, FileEntry[]> = structuredClone(INITIAL_MOCK_FILES);
+
+export function resetMockState(
+  overrides?: Partial<{
+    config: Partial<VmConfig>;
+    runtime: Partial<RuntimeState>;
+    health: Partial<HealthSnapshot>;
+    host: Partial<HostMetrics> | null;
+    install_drive: Partial<InstallDriveInfo>;
+  }>
+) {
+  mockFilesMap = structuredClone(INITIAL_MOCK_FILES);
   mockHostOverride = overrides?.host ?? null;
+  mockInstalledToolkits = new Set(['net_core', 'packet_sec']);
+  if (overrides?.config?.tier === 'desktop') {
+    mockInstalledToolkits.add('desktop');
+  }
+  mockInstallDrive = {
+    exe_path: 'C:\\Users\\Student\\AppData\\Local\\Programs\\NtscVM-Cage\\NtscVM-Cage.exe',
+    exe_drive: 'C:',
+    system_drive: 'C:',
+    on_system_drive: true,
+    storage_drive: 'C:',
+    ...overrides?.install_drive,
+  };
   mockConfig = {
     tier: 'base',
     vcpus: 2,
@@ -164,6 +227,21 @@ export function resetMockState(overrides?: Partial<{ config: Partial<VmConfig>; 
     storage_dir: 'C:\\Users\\Student\\.ntscvm-cage',
     apt_mirror: 'https://mirrors.ustc.edu.cn/debian',
     host_proxy_port: null,
+    active_instance_id: 'default',
+    instances: [
+      {
+        ...DEFAULT_INSTANCE,
+        tier: overrides?.config?.tier ?? 'base',
+        vcpus: overrides?.config?.vcpus ?? 2,
+        memory_mb: overrides?.config?.memory_mb ?? 1536,
+        toolkits:
+          overrides?.config?.tier === 'desktop'
+            ? ['net_core', 'packet_sec', 'desktop']
+            : ['net_core', 'packet_sec'],
+      },
+    ],
+    import_host_ssh_keys: true,
+    custom_ssh_public_keys: [],
     port_forwards: [
       {
         id: 'pf-http-8080',
@@ -190,6 +268,8 @@ export function resetMockState(overrides?: Partial<{ config: Partial<VmConfig>; 
   };
   mockRuntime = {
     state: 'Running',
+    instance_id: mockConfig.active_instance_id ?? 'default',
+    distro: 'debian13',
     tier: mockConfig.tier,
     accel: mockConfig.accel,
     agent_port: 17700,
@@ -218,6 +298,8 @@ export function resetMockState(overrides?: Partial<{ config: Partial<VmConfig>; 
     desktop_running: false,
     capture_active: false,
     capture_file: null,
+    primary_interface: 'eth0',
+    distro: 'debian13',
     listening_ports: [
       { protocol: 'tcp', port: 22, process_name: 'sshd', pid: 412, bind_addr: '0.0.0.0' },
       { protocol: 'tcp', port: 80, process_name: 'nginx', pid: 618, bind_addr: '0.0.0.0' },
@@ -240,12 +322,19 @@ export const ipc = {
       whpx_available: true,
       recommended_accel: 'whpx',
       dism_command: DISM_WHPX_CMD,
+      install_drive: { ...mockInstallDrive },
       checks: [
-        { id: 'os', name: 'Windows OS Version (x64)', status: 'pass', message: 'Windows 11 24H2 (Build 26100) x64' },
-        { id: 'disk', name: 'Available Disk Space', status: 'pass', message: '64.2 GB free (>= 8 GB recommended)' },
-        { id: 'webview2', name: 'WebView2 Runtime', status: 'pass', message: 'Edge WebView2 131.x detected' },
-        { id: 'whpx', name: 'WHPX Hardware Virtualization', status: 'pass', message: 'Windows Hypervisor Platform enabled' },
-        { id: 'qemu', name: 'Bundled QEMU Runtime & SAC Check', status: 'pass', message: 'qemu-system-x86_64.exe verified (SHA-256 OK)' },
+        { id: 'windows_version', name: 'Windows OS', status: 'pass', message: 'Windows 11 24H2 (Build 26100) x64' },
+        { id: 'disk_space', name: 'Disk Space', status: 'pass', message: '64.2 GB free' },
+        { id: 'webview2', name: 'WebView2', status: 'pass', message: 'Edge WebView2 131.x' },
+        { id: 'whpx', name: 'WHPX', status: 'pass', message: 'Enabled' },
+        { id: 'qemu_runtime', name: 'QEMU Runtime', status: 'pass', message: 'qemu-system-x86_64.exe verified' },
+        {
+          id: 'install_drive',
+          name: 'Install Drive',
+          status: mockInstallDrive.on_system_drive ? 'pass' : 'warn',
+          message: `${mockInstallDrive.exe_drive} (${mockInstallDrive.exe_path})`,
+        },
       ],
     };
   },
@@ -264,22 +353,168 @@ export const ipc = {
       };
     }
     return {
-      config: { ...mockConfig, port_forwards: [...mockConfig.port_forwards] },
-      runtime: { ...mockRuntime, qemu_pid: mockRuntime.state === 'Running' ? mockRuntime.qemu_pid ?? 4812 : null },
+      config: {
+        ...mockConfig,
+        port_forwards: [...mockConfig.port_forwards],
+        instances: mockConfig.instances ? [...mockConfig.instances] : [],
+        custom_ssh_public_keys: [...(mockConfig.custom_ssh_public_keys ?? [])],
+      },
+      runtime: {
+        ...mockRuntime,
+        qemu_pid: mockRuntime.state === 'Running' ? mockRuntime.qemu_pid ?? 4812 : null,
+      },
       health: mockRuntime.state === 'Running' ? { ...mockHealth } : null,
       host: buildMockHostMetrics(),
+      install_drive: { ...mockInstallDrive },
     };
   },
 
-  async probeMirrors(tier: ImageTier): Promise<MirrorProbe[]> {
+  async probeMirrors(tier: ImageTier, distro?: DistroId): Promise<MirrorProbe[]> {
     if (isTauriRuntime()) {
-      return tauriInvoke<MirrorProbe[]>('cmd_probe_mirrors', { tier });
+      return tauriInvoke<MirrorProbe[]>('cmd_probe_mirrors', { tier, distro });
     }
+    const target = distro ?? 'debian13';
     return [
-      { name: 'USTC Mirror (中国科学技术大学)', url: `https://mirrors.ustc.edu.cn/ntscvm/debian13-${tier}.qcow2`, latency_ms: 28, selected: true },
-      { name: 'NJU Mirror (南京大学)', url: `https://mirrors.nju.edu.cn/ntscvm/debian13-${tier}.qcow2`, latency_ms: 41, selected: false },
-      { name: 'GitHub Releases (Official)', url: `https://github.com/ntscvm/cage/releases/download/v0.1.1/debian13-${tier}.qcow2`, latency_ms: 196, selected: false },
+      { name: 'USTC', url: `https://mirrors.ustc.edu.cn/ntscvm/${target}.qcow2`, latency_ms: 22, selected: true },
+      { name: 'TUNA', url: `https://mirrors.tuna.tsinghua.edu.cn/ntscvm/${target}.qcow2`, latency_ms: 34, selected: false },
+      { name: 'Aliyun', url: `https://mirrors.aliyun.com/ntscvm/${target}.qcow2`, latency_ms: 48, selected: false },
     ];
+  },
+
+  async createInstance(
+    name: string,
+    distro: DistroId,
+    toolkits: ToolkitId[],
+    vcpus: number,
+    memoryMb: number,
+    onProgress?: (p: DownloadProgress) => void
+  ): Promise<VmInstance> {
+    if (isTauriRuntime()) {
+      let unlisten: (() => void) | undefined;
+      if (onProgress) {
+        const { listen } = await import('@tauri-apps/api/event');
+        unlisten = await listen<DownloadProgress>('ntscvm://download-progress', (evt) => {
+          onProgress(evt.payload);
+        });
+      }
+      try {
+        return await tauriInvoke<VmInstance>('cmd_create_instance', {
+          name,
+          distro,
+          toolkits,
+          vcpus,
+          memoryMb,
+        });
+      } finally {
+        unlisten?.();
+      }
+    }
+
+    const tier: ImageTier = toolkits.includes('desktop') ? 'desktop' : 'base';
+    const total = 480_000_000;
+    for (const frac of [0.35, 0.75, 1.0]) {
+      onProgress?.({
+        tier,
+        distro,
+        mirror_name: 'USTC',
+        downloaded_bytes: Math.round(total * frac),
+        total_bytes: total,
+        speed_bps: 42_000_000,
+        phase: frac < 1 ? 'downloading' : 'verifying',
+      });
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    onProgress?.({
+      tier,
+      distro,
+      mirror_name: distro,
+      downloaded_bytes: 3,
+      total_bytes: 6,
+      speed_bps: 0,
+      phase: 'provisioning',
+      step_index: 3,
+      step_total: 6,
+      stage_message: 'Installing ntscvm-agent & selected toolkits',
+    });
+    await new Promise((r) => setTimeout(r, 90));
+
+    const inst: VmInstance = {
+      id: `${distro}-${Date.now()}`,
+      name: name.trim() || distro,
+      distro,
+      tier,
+      toolkits: [...toolkits],
+      vcpus,
+      memory_mb: memoryMb,
+      provisioned: true,
+      legacy_prebuilt: false,
+      created_at: new Date().toISOString(),
+    };
+    mockConfig.instances = [...(mockConfig.instances ?? []), inst];
+    mockConfig.active_instance_id = inst.id;
+    mockConfig.tier = tier;
+    mockConfig.vcpus = vcpus;
+    mockConfig.memory_mb = memoryMb;
+    mockRuntime = {
+      ...mockRuntime,
+      instance_id: inst.id,
+      distro,
+      tier,
+      state: 'Stopped',
+    };
+    mockInstalledToolkits = new Set(toolkits);
+    onProgress?.({
+      tier,
+      distro,
+      mirror_name: distro,
+      downloaded_bytes: 6,
+      total_bytes: 6,
+      speed_bps: 0,
+      phase: 'done',
+      step_index: 6,
+      step_total: 6,
+      sha256: '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+    });
+    return inst;
+  },
+
+  async switchInstance(id: string): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>('cmd_switch_instance', { id });
+    }
+    const target = mockConfig.instances?.find((i) => i.id === id);
+    if (target) {
+      mockConfig.active_instance_id = target.id;
+      mockConfig.tier = target.tier;
+      mockConfig.vcpus = target.vcpus;
+      mockConfig.memory_mb = target.memory_mb;
+      mockRuntime = {
+        ...mockRuntime,
+        instance_id: target.id,
+        distro: target.distro,
+        tier: target.tier,
+        state: 'Stopped',
+      };
+      mockInstalledToolkits = new Set(target.toolkits);
+    }
+    return this.getSnapshot();
+  },
+
+  async deleteInstance(id: string): Promise<AppSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<AppSnapshot>('cmd_delete_instance', { id });
+    }
+    mockConfig.instances = (mockConfig.instances ?? []).filter((i) => i.id !== id);
+    if (mockConfig.active_instance_id === id && mockConfig.instances.length > 0) {
+      const next = mockConfig.instances[0];
+      mockConfig.active_instance_id = next.id;
+      mockConfig.tier = next.tier;
+      mockRuntime.instance_id = next.id;
+      mockRuntime.distro = next.distro;
+      mockRuntime.tier = next.tier;
+    }
+    mockRuntime.state = 'Stopped';
+    return this.getSnapshot();
   },
 
   async downloadImage(
@@ -305,21 +540,20 @@ export const ipc = {
       tier === 'desktop'
         ? 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
         : '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
-    const steps = [0.25, 0.55, 0.85, 1.0];
-    for (const frac of steps) {
+    for (const frac of [0.25, 0.65, 1.0]) {
       onProgress?.({
         tier,
-        mirror_name: 'USTC Mirror (中国科学技术大学)',
+        mirror_name: 'USTC',
         downloaded_bytes: Math.round(total * frac),
         total_bytes: total,
         speed_bps: 48_500_000,
         phase: frac < 1 ? 'downloading' : 'verifying',
       });
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 80));
     }
     onProgress?.({
       tier,
-      mirror_name: 'USTC Mirror (中国科学技术大学)',
+      mirror_name: 'USTC',
       downloaded_bytes: total,
       total_bytes: total,
       speed_bps: 0,
@@ -408,11 +642,23 @@ export const ipc = {
         unlisten?.();
       }
     }
-    await new Promise((r) => setTimeout(r, 350));
+    await new Promise((r) => setTimeout(r, 250));
     mockConfig.tier = 'desktop';
     mockConfig.vcpus = Math.max(mockConfig.vcpus, 4);
     mockConfig.memory_mb = Math.max(mockConfig.memory_mb, 3072);
+    mockConfig.instances = (mockConfig.instances ?? []).map((inst) =>
+      inst.id === mockConfig.active_instance_id
+        ? {
+            ...inst,
+            tier: 'desktop',
+            vcpus: mockConfig.vcpus,
+            memory_mb: mockConfig.memory_mb,
+            toolkits: inst.toolkits.includes('desktop') ? inst.toolkits : [...inst.toolkits, 'desktop'],
+          }
+        : inst
+    );
     mockRuntime.tier = 'desktop';
+    mockInstalledToolkits.add('desktop');
     return { ...mockRuntime };
   },
 
@@ -440,6 +686,16 @@ export const ipc = {
     mockConfig.port_forwards = mockConfig.port_forwards.filter((r) => r.id !== id);
   },
 
+  async togglePortForward(id: string, enabled: boolean): Promise<PortForwardRule[]> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<PortForwardRule[]>('cmd_port_toggle', { id, enabled });
+    }
+    mockConfig.port_forwards = mockConfig.port_forwards.map((r) =>
+      r.id === id ? { ...r, enabled } : r
+    );
+    return [...mockConfig.port_forwards];
+  },
+
   async openExternalTerminal(): Promise<string> {
     if (isTauriRuntime()) {
       return tauriInvoke<string>('cmd_open_external_ssh');
@@ -447,7 +703,7 @@ export const ipc = {
     return `wt.exe ssh -F "%USERPROFILE%\\.ntscvm-cage\\ssh\\config" ntscvm`;
   },
 
-  async startDesktop(mode: DesktopMode): Promise<{ novnc_port?: number; rdp_port?: number }> {
+  async startDesktop(mode: DesktopMode): Promise<{ novnc_port?: number | null; rdp_port?: number | null }> {
     if (isTauriRuntime()) {
       return tauriInvoke('cmd_desktop_start', { mode });
     }
@@ -468,6 +724,17 @@ export const ipc = {
     }
     mockHealth = { ...mockHealth, desktop_mode: 'rdp', desktop_running: true };
     return `mstsc.exe /v:127.0.0.1:${mockRuntime.rdp_port ?? 13389}`;
+  },
+
+  async getDesktopCredentials(): Promise<DesktopCredentials> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DesktopCredentials>('cmd_get_desktop_credentials');
+    }
+    return {
+      username: 'ntsc',
+      vnc_password: 'mock-vnc-password',
+      rdp_password: 'mock-rdp-password',
+    };
   },
 
   async execInGuest(command: string): Promise<{ exit_code: number; stdout: string; stderr: string }> {
@@ -530,12 +797,12 @@ export const ipc = {
     return entry;
   },
 
-  async downloadFile(guestPath: string): Promise<{ host_path: string }> {
+  async downloadFile(guestPath: string, destPath?: string): Promise<{ host_path: string }> {
     if (isTauriRuntime()) {
-      return tauriInvoke<{ host_path: string }>('cmd_files_download', { path: guestPath });
+      return tauriInvoke<{ host_path: string }>('cmd_files_download', { path: guestPath, destPath });
     }
     const fileName = guestPath.split('/').pop() || 'download.bin';
-    return { host_path: `${mockConfig.storage_dir}\\captures\\${fileName}` };
+    return { host_path: destPath ?? `${mockConfig.storage_dir}\\captures\\${fileName}` };
   },
 
   async updateResources(vcpus: number, memoryMb: number): Promise<VmConfig> {
@@ -575,6 +842,121 @@ export const ipc = {
       return tauriInvoke('cmd_export_diagnostics');
     }
     return { zip_path: `${mockConfig.storage_dir}\\logs\\ntscvm-diagnostics-sanitized.zip` };
+  },
+
+  async listHostSshKeys(): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string[]>('cmd_list_host_ssh_keys');
+    }
+    return [...mockHostSshKeys];
+  },
+
+  async updateSshSettings(
+    importHostSshKeys: boolean,
+    customSshPublicKeys: string[]
+  ): Promise<SshSettingsResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<SshSettingsResult>('cmd_update_ssh_settings', {
+        importHostSshKeys,
+        customSshPublicKeys,
+      });
+    }
+    mockConfig = {
+      ...mockConfig,
+      import_host_ssh_keys: importHostSshKeys,
+      custom_ssh_public_keys: [...customSshPublicKeys],
+    };
+    return { config: { ...mockConfig }, host_keys: [...mockHostSshKeys] };
+  },
+
+  async getPackageCatalog(): Promise<PackageCatalogResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<PackageCatalogResponse>('cmd_packages_catalog');
+    }
+    const all: { id: ToolkitId; name: string; packages: string[] }[] = [
+      { id: 'net_core', name: 'Networking Core', packages: ['iproute2', 'netcat-openbsd', 'socat', 'dnsutils', 'iperf3', 'nftables'] },
+      { id: 'packet_sec', name: 'Packet & Security', packages: ['tcpdump', 'tshark', 'nmap', 'hping3', 'python3-scapy'] },
+      { id: 'web_lab', name: 'Services & Targets', packages: ['nginx-light', 'dnsmasq-base', 'lftp', 'jq', 'python3-pip'] },
+      { id: 'dev_build', name: 'Dev & Build', packages: ['git', 'vim', 'tmux', 'build-essential', 'python3-venv'] },
+      { id: 'desktop', name: 'XFCE Desktop + Wireshark', packages: ['xfce4', 'tigervnc-standalone-server', 'novnc', 'xrdp', 'wireshark', 'firefox-esr'] },
+    ];
+    const distro = mockRuntime.distro ?? 'debian13';
+    return {
+      distro,
+      pkg_manager: distro === 'centos_stream9' || distro === 'fedora42' ? 'dnf' : 'apt',
+      toolkits: all.map((kit) => {
+        const installed = mockInstalledToolkits.has(kit.id);
+        return {
+          id: kit.id,
+          name: kit.name,
+          installed,
+          packages: kit.packages,
+          missing_packages: installed ? [] : kit.packages,
+        };
+      }),
+    };
+  },
+
+  async installPackages(toolkits: string[]): Promise<PackageInstallResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<PackageInstallResponse>('cmd_packages_install', { toolkits });
+    }
+    for (const k of toolkits) {
+      mockInstalledToolkits.add(k);
+    }
+    if (toolkits.includes('desktop')) {
+      mockConfig.tier = 'desktop';
+      mockConfig.instances = (mockConfig.instances ?? []).map((inst) =>
+        inst.id === mockConfig.active_instance_id
+          ? {
+              ...inst,
+              tier: 'desktop',
+              toolkits: Array.from(new Set([...inst.toolkits, ...toolkits])) as ToolkitId[],
+            }
+          : inst
+      );
+      mockRuntime.tier = 'desktop';
+    }
+    return {
+      exit_code: 0,
+      installed: toolkits,
+      skipped: [],
+      log: `Installed toolkits: ${toolkits.join(', ')}`,
+    };
+  },
+
+  async pickFile(title?: string, filter?: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string | null>('cmd_pick_file', { title, filter });
+    }
+    return 'D:\\images\\debian13-base-0.1.0.qcow2';
+  },
+
+  async pickFolder(title?: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string | null>('cmd_pick_folder', { title });
+    }
+    return 'D:\\NtscVM-Data';
+  },
+
+  async saveFile(defaultName: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string | null>('cmd_save_file', { defaultName });
+    }
+    return `${mockConfig.storage_dir}\\captures\\${defaultName}`;
+  },
+
+  async openUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<void>('cmd_open_url', { url });
+    }
+    window.open(url, '_blank', 'noopener');
+  },
+
+  async openFolder(path: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<void>('cmd_open_folder', { path });
+    }
   },
 
   getPtyWsUrl(runtime: RuntimeState): string | null {

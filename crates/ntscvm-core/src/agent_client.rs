@@ -7,7 +7,8 @@ use crate::arch::{
     AgentDesktopState, AgentHealthzWire, AgentTransport, AptMirrorRequest, AptMirrorResponse,
     CaptureStartRequest, CaptureStartResponse, CaptureStopResponse, CoreError, CoreResult,
     DesktopMode, DesktopModeRequest, ExecRequest, ExecResponse, FileListResponse,
-    FileUploadResponse, ProxyConfigRequest, ProxyConfigResponse, async_trait,
+    FileUploadResponse, PackageCatalogResponse, PackageInstallRequest, PackageInstallResponse,
+    ProxyConfigRequest, ProxyConfigResponse, async_trait,
 };
 
 /// Authenticated HTTP/WS client for Guest `ntscvm-agent` (`127.0.0.1:<agent_port>` -> `:7700`).
@@ -296,6 +297,38 @@ impl AgentTransport for AgentClient {
             .http
             .post(self.endpoint("/v1/capture/stop"))
             .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| CoreError::AgentError {
+                status: None,
+                message: e.to_string(),
+            })?;
+        Self::decode_response(resp).await
+    }
+
+    async fn package_catalog(&self) -> CoreResult<PackageCatalogResponse> {
+        let resp = self
+            .http
+            .get(self.endpoint("/v1/packages/catalog"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| CoreError::AgentError {
+                status: None,
+                message: e.to_string(),
+            })?;
+        Self::decode_response(resp).await
+    }
+
+    async fn install_packages(
+        &self,
+        req: &PackageInstallRequest,
+    ) -> CoreResult<PackageInstallResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint("/v1/packages/install"))
+            .timeout(Duration::from_secs(600))
+            .json(req)
             .send()
             .await
             .map_err(|e| CoreError::AgentError {

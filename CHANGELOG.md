@@ -5,6 +5,20 @@ All notable changes to **NtscVM-Cage** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-15
+
+### Added
+- **Multi-Distro Cloud Presets**: Added `Ubuntu 24.04 LTS`, `CentOS Stream 9`, `Fedora Cloud 42`, and `Kali Linux` alongside `Debian 13` in `images-manifest.json` (`schemaVersion: 2`), backed by official checksum verification, `.tar.xz` -> `qcow2` conversion, and first-boot NoCloud seed provisioning (`crates/ntscvm-core/src/provisioner.rs`).
+- **Multi-Instance Lifecycle**: Isolated per-instance storage (`vm/<id>/system.qcow2` + `home.qcow2`), sidebar instance switcher dropdown, `ntscvm instance` CLI commands, and 1-at-a-time VM switching & deletion while preserving legacy `v0.1.0`/`v0.1.1` `vm/` layouts.
+- **Modular Toolkits & Toolkits Page**: Added 5 cross-distro toolkits (`net_core`, `packet_sec`, `web_lab`, `dev_build`, `desktop`) selectable in the Deploy Wizard and installable post-boot from the new `Toolkits` UI page, `/v1/packages/{catalog,install}`, and `ntscvm pkg`.
+- **Host SSH Key Auto-Import**: Automatic discovery & injection of Windows `%USERPROFILE%\.ssh\id_{ed25519,rsa,ecdsa}.pub` plus custom public keys, Windows `icacls` private key NTFS ACL hardening, and guest SELinux `restorecon` handling.
+- **Install Drive Guidance**: Added `install_drive` Doctor check and non-system-drive warning banner explaining Windows NTFS ACL / WHPX / Defender consequences, paired with C-drive vs non-C-drive pros/cons in the Deploy Wizard.
+
+### Changed & Fixed
+- **Security & Desktop Fixes**: Replaced hardcoded `ntsc` / `-SecurityTypes None` defaults with persisted `secrets.json` VNC/RDP credentials passed via `fw_cfg` and `NoVncCanvas`, plus copyable RDP credentials and `firefox-esr`/`firefox` launcher fallback.
+- **Guest & Host Stability**: Switched packet capture default interface to `auto`, added ext4/XFS/Btrfs `[subvol]` root filesystem expansion, fixed NoCloud SMBIOS `ds=nocloud-net` provisioning & direct `Xvnc :1` desktop startup, moved blocking Tauri IPC commands onto `spawn_blocking`, replaced WinForms PowerShell dialogs with native Win32 UTF-16 file/folder/save pickers and `ShellExecuteExW` launchers, added cross-process `config.json` `LockFile`/`UnlockFile` + `MoveFileExW` retry, stopped running VMs cleanly before disk reset, added port forward enable/disable toggle, and fixed Xterm resize fit on tab switch.
+- **UI Polish**: Removed unnecessary header subtitles and micro-copy while keeping `USTC / TUNA / Aliyun` mirror descriptions, added `USTC / TUNA / Aliyun` `dnf` mirror generation, and eliminated AI visual/copy slop (`kill-ai-slop`).
+
 ## [0.1.1] - 2026-12-14
 
 ### Added

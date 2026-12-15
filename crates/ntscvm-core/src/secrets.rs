@@ -50,6 +50,7 @@ pub fn load_or_create_secrets(paths: &AppPaths) -> CoreResult<SecretsStore> {
     }
     let store = SecretsStore::default();
     atomic_write_json(&file, &store)?;
+    restrict_file_to_current_user(&file);
     Ok(store)
 }
 
@@ -64,6 +65,7 @@ pub fn ensure_ssh_keypair(paths: &AppPaths) -> CoreResult<String> {
     if priv_path.exists() && pub_path.exists() {
         let pub_key = fs::read_to_string(&pub_path)?.trim().to_string();
         if !pub_key.is_empty() {
+            restrict_file_to_current_user(&priv_path);
             return Ok(pub_key);
         }
     }
@@ -82,7 +84,7 @@ pub fn ensure_ssh_keypair(paths: &AppPaths) -> CoreResult<String> {
 
     fs::write(&priv_path, priv_openssh.as_bytes())?;
     fs::write(&pub_path, format!("{pub_openssh}\n"))?;
-    restrict_private_key_permissions(&priv_path);
+    restrict_file_to_current_user(&priv_path);
 
     Ok(pub_openssh)
 }
@@ -112,14 +114,136 @@ pub fn write_ssh_config(paths: &AppPaths, ssh_port: u16) -> CoreResult<()> {
 }
 
 #[cfg(unix)]
-fn restrict_private_key_permissions(path: &Path) {
+pub fn restrict_file_to_current_user(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
+/// Restrict a sensitive file on Windows to owner-only Full Control (`*SID:(F)` / `<user>:F`)
+/// with inheritance disabled so both reads by other local users and owner rewrites are safe.
 #[cfg(not(unix))]
-fn restrict_private_key_permissions(_path: &Path) {
-    // On Windows, `%USERPROFILE%\.ntscvm-cage` inherits user-private NTFS ACLs.
+pub fn restrict_file_to_current_user(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let icacls = crate::paths::windows_system_binary("icacls.exe");
+        let whoami = crate::paths::windows_system_binary("whoami.exe");
+
+        // Resolve the real current user SID via `whoami /user /fo csv /nh` (handles MSA/Entra/domain accounts),
+        // falling back to `%USERNAME%` only if whoami fails.
+        let mut sid_or_user: Option<String> = None;
+        let mut who_cmd = Command::new(&whoami);
+        who_cmd.creation_flags(0x0800_0000);
+        if let Ok(out) = who_cmd.args(["/user", "/fo", "csv", "/nh"]).output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(last_col) = text.trim().rsplit(',').next() {
+                let sid = last_col.trim().trim_matches('"').trim();
+                if sid.starts_with("S-1-") {
+                    sid_or_user = Some(format!("*{sid}"));
+                }
+            }
+        }
+        if sid_or_user.is_none()
+            && let Ok(user) = std::env::var("USERNAME")
+        {
+            let trimmed = user.trim();
+            if !trimmed.is_empty() {
+                sid_or_user = Some(trimmed.to_string());
+            }
+        }
+        let Some(principal) = sid_or_user else {
+            return;
+        };
+
+        let grant_arg = format!("{principal}:F");
+        let mut cmd = Command::new(&icacls);
+        cmd.creation_flags(0x0800_0000);
+        let _ = cmd
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", &grant_arg])
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+/// Validate that a single line looks like an OpenSSH public key (no newlines/control/Unicode breaks).
+pub fn is_valid_ssh_public_key(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "ssh-ed25519 ",
+        "ssh-rsa ",
+        "ecdsa-sha2-nistp256 ",
+        "ecdsa-sha2-nistp384 ",
+        "ecdsa-sha2-nistp521 ",
+        "sk-ssh-ed25519@openssh.com ",
+        "sk-ecdsa-sha2-nistp256@openssh.com ",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p)) && trimmed.split_whitespace().count() >= 2
+}
+
+/// Discover public keys inside a specific `.ssh` directory (`id_ed25519.pub`, `id_rsa.pub`, `id_ecdsa.pub`).
+pub fn discover_host_ssh_public_keys_in(ssh_dir: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for file_name in ["id_ed25519.pub", "id_rsa.pub", "id_ecdsa.pub"] {
+        let p = ssh_dir.join(file_name);
+        if let Ok(raw) = fs::read_to_string(p) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if is_valid_ssh_public_key(trimmed) && !keys.iter().any(|k| k == trimmed) {
+                    keys.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Discover public keys from the Windows host user's `%USERPROFILE%\.ssh\` (or `$HOME/.ssh/`).
+pub fn discover_host_ssh_public_keys() -> Vec<String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from);
+    let Some(home_dir) = home else {
+        return Vec::new();
+    };
+    discover_host_ssh_public_keys_in(&home_dir.join(".ssh"))
+}
+
+/// Collect and deduplicate SSH public keys to inject into the guest (`app key` + optional host keys + custom keys).
+pub fn collect_ssh_public_keys(
+    paths: &AppPaths,
+    import_host: bool,
+    custom_keys: &[String],
+) -> CoreResult<Vec<String>> {
+    let mut merged = vec![ensure_ssh_keypair(paths)?];
+    if import_host {
+        for k in discover_host_ssh_public_keys() {
+            if !merged.iter().any(|existing| existing == &k) {
+                merged.push(k);
+            }
+        }
+    }
+    for k in custom_keys {
+        let trimmed = k.trim();
+        if is_valid_ssh_public_key(trimmed) && !merged.iter().any(|existing| existing == trimmed) {
+            merged.push(trimmed.to_string());
+        }
+    }
+    Ok(merged)
 }
 
 #[cfg(test)]
@@ -149,5 +273,40 @@ mod tests {
         assert!(cfg_text.contains("Host ntscvm"));
         assert!(cfg_text.contains("Port 54122"));
         assert!(cfg_text.contains("User ntsc"));
+    }
+
+    #[test]
+    fn discovers_and_merges_host_and_custom_ssh_public_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path().join("data"), None);
+        let host_ssh = dir.path().join("host_ssh");
+        fs::create_dir_all(&host_ssh).unwrap();
+        fs::write(
+            host_ssh.join("id_ed25519.pub"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIhostkey host@pc\nnot-a-valid-key\n",
+        )
+        .unwrap();
+        fs::write(
+            host_ssh.join("id_rsa.pub"),
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCtest rsa@pc\n",
+        )
+        .unwrap();
+
+        let discovered = discover_host_ssh_public_keys_in(&host_ssh);
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered[0].starts_with("ssh-ed25519 "));
+        assert!(discovered[1].starts_with("ssh-rsa "));
+
+        let custom = vec![
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIcustom custom@laptop".to_string(),
+            "invalid key".to_string(),
+        ];
+        let merged = collect_ssh_public_keys(&paths, false, &custom).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].ends_with("ntscvm-host"));
+        assert_eq!(
+            merged[1],
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIcustom custom@laptop"
+        );
     }
 }

@@ -65,6 +65,7 @@ async def test_desktop_start_stop_and_mutex_switch(tmp_path: Path) -> None:
         run_cmd=fake_runner,
         port_probe=ok_probe,
         spawn_websockify=fake_websockify,  # type: ignore[arg-type]
+        config=cfg,
     )
     app = create_app(cfg, desktop_manager=desktop)
 
@@ -100,7 +101,7 @@ async def test_desktop_start_failure_returns_500_and_stays_stopped(tmp_path: Pat
         return False
 
     cfg = RuntimeConfig(agent_token="tok", home_root=tmp_path)
-    desktop = DesktopManager(port_probe=fail_probe)
+    desktop = DesktopManager(port_probe=fail_probe, config=cfg)
     app = create_app(cfg, desktop_manager=desktop)
 
     async with TestClient(TestServer(app)) as client:

@@ -6,11 +6,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use chrono::DateTime;
-use ntscvm_core::downloader::{ImageManifest, find_images_manifest, probe_mirrors};
+use ntscvm_core::doctor::inspect_install_drive;
+use ntscvm_core::downloader::{ImageManifest, find_images_manifest, probe_entry_mirrors};
+use ntscvm_core::manager::CreateInstanceRequest;
+use ntscvm_core::paths::{
+    sanitize_download_filename, shell_open_folder, shell_open_url, validate_localhost_url,
+    windows_system_binary,
+};
+use ntscvm_core::secrets::{
+    discover_host_ssh_public_keys, is_valid_ssh_public_key, load_or_create_secrets,
+};
 use ntscvm_core::{
-    AgentTransport, AppSnapshot, AptMirrorRequest, CaptureStartRequest, DesktopMode, DoctorReport,
-    ExecRequest, HostMetricsSampler, ImageTier, MirrorProbe, PortForwardRule, Protocol,
-    ProxyConfigRequest, ResetMode, RuntimeState, VmConfig, VmLifecycle, VmManager, VmState,
+    AgentTransport, AppSnapshot, AptMirrorRequest, CaptureStartRequest, DesktopMode, DistroId,
+    DoctorReport, ExecRequest, HostMetricsSampler, ImageTier, MirrorProbe, PackageCatalogResponse,
+    PackageInstallRequest, PackageInstallResponse, PortForwardRule, Protocol, ProxyConfigRequest,
+    ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance, VmLifecycle, VmManager, VmState,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -102,6 +112,19 @@ pub struct DiagnosticsResult {
     pub zip_path: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct DesktopCredentials {
+    pub username: String,
+    pub vnc_password: String,
+    pub rdp_password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SshSettingsResult {
+    pub config: VmConfig,
+    pub host_keys: Vec<String>,
+}
+
 fn normalize_guest_rel_path(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed == "/home/ntsc" || trimmed == "/home/ntsc/" || trimmed.is_empty() {
@@ -126,12 +149,18 @@ fn to_guest_abs_path(rel_or_abs: &str) -> String {
 
 #[tauri::command]
 async fn cmd_doctor(state: State<'_, AppState>) -> Result<DoctorReport, String> {
-    state.manager.doctor().map_err(err_str)
+    let mgr = Arc::clone(&state.manager);
+    tokio::task::spawn_blocking(move || mgr.doctor())
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)
 }
 
 #[tauri::command]
 async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let config = state.manager.load_config().map_err(err_str)?;
+    let paths = state.manager.effective_paths().map_err(err_str)?;
+    let install_drive = Some(inspect_install_drive(&paths));
     let runtime = state.manager.status().await.map_err(err_str)?;
     let health = if runtime.state == VmState::Running {
         state.manager.guest_health().await.ok()
@@ -148,18 +177,27 @@ async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, Str
         runtime,
         health,
         host,
+        install_drive,
     })
 }
 
 #[tauri::command]
-async fn cmd_probe_mirrors(tier: ImageTier) -> Result<Vec<MirrorProbe>, String> {
+async fn cmd_probe_mirrors(
+    tier: ImageTier,
+    distro: Option<DistroId>,
+) -> Result<Vec<MirrorProbe>, String> {
     let manifest_path =
         find_images_manifest().ok_or_else(|| "images-manifest.json not found".to_string())?;
     let manifest = ImageManifest::load_from_file(&manifest_path).map_err(err_str)?;
-    let entry = manifest
-        .find_tier(tier)
-        .ok_or_else(|| format!("tier `{tier}` not found in images-manifest.json"))?;
-    Ok(probe_mirrors(&entry.mirrors, Duration::from_secs(5)).await)
+    let entry = if let Some(d) = distro {
+        manifest
+            .find_cloud_distro(d)
+            .or_else(|| manifest.find_tier(tier))
+    } else {
+        manifest.find_tier(tier)
+    }
+    .ok_or_else(|| format!("image entry for `{tier}` not found in images-manifest.json"))?;
+    Ok(probe_entry_mirrors(entry, Duration::from_secs(5)).await)
 }
 
 #[tauri::command]
@@ -181,10 +219,20 @@ async fn cmd_download_image(
         .await
         .map_err(err_str)?;
 
-    let mut cfg = state.manager.load_config().map_err(err_str)?;
-    cfg.tier = tier;
-    cfg.setup_completed = true;
-    state.manager.save_config(&cfg).map_err(err_str)?;
+    state
+        .manager
+        .mutate_config(|cfg| {
+            cfg.tier = tier;
+            cfg.setup_completed = true;
+            if let Some(active) = cfg.active_instance_mut()
+                && active.legacy_prebuilt
+                && active.distro == DistroId::Debian13
+            {
+                active.tier = tier;
+            }
+            Ok(())
+        })
+        .map_err(err_str)?;
 
     Ok(Sha256Result { sha256: final_sha })
 }
@@ -196,15 +244,27 @@ async fn cmd_import_image(
     file_path: String,
 ) -> Result<Sha256Result, String> {
     let path = PathBuf::from(&file_path);
-    let (_status, computed_sha256) = state
-        .manager
-        .import_image_verified(tier, &path, None)
-        .map_err(err_str)?;
+    let mgr = Arc::clone(&state.manager);
+    let (_status, computed_sha256) =
+        tokio::task::spawn_blocking(move || mgr.import_image_verified(tier, &path, None))
+            .await
+            .map_err(err_str)?
+            .map_err(err_str)?;
 
-    let mut cfg = state.manager.load_config().map_err(err_str)?;
-    cfg.tier = tier;
-    cfg.setup_completed = true;
-    state.manager.save_config(&cfg).map_err(err_str)?;
+    state
+        .manager
+        .mutate_config(|cfg| {
+            cfg.tier = tier;
+            cfg.setup_completed = true;
+            if let Some(active) = cfg.active_instance_mut()
+                && active.legacy_prebuilt
+                && active.distro == DistroId::Debian13
+            {
+                active.tier = tier;
+            }
+            Ok(())
+        })
+        .map_err(err_str)?;
 
     Ok(Sha256Result {
         sha256: computed_sha256,
@@ -249,6 +309,45 @@ async fn cmd_upgrade_to_desktop(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RuntimeState, String> {
+    let cfg = state.manager.load_config().map_err(err_str)?;
+    let is_cloud = cfg
+        .active_instance()
+        .is_some_and(|inst| !inst.legacy_prebuilt);
+
+    if is_cloud {
+        let rt = state.manager.status().await.map_err(err_str)?;
+        if rt.state != VmState::Running {
+            return Err(
+                "Please start the VM first to install the desktop toolkit into this cloud instance."
+                    .to_string(),
+            );
+        }
+        let client = state.manager.agent_client().map_err(err_str)?;
+        let res = client
+            .install_packages(&PackageInstallRequest {
+                toolkits: vec!["desktop".to_string()],
+            })
+            .await
+            .map_err(err_str)?;
+        if res.exit_code != 0 {
+            return Err(format!("Desktop toolkit installation failed:\n{}", res.log));
+        }
+        state
+            .manager
+            .mutate_config(|cfg_mut| {
+                cfg_mut.tier = ImageTier::Desktop;
+                if let Some(active) = cfg_mut.active_instance_mut() {
+                    active.tier = ImageTier::Desktop;
+                    if !active.toolkits.contains(&ToolkitId::Desktop) {
+                        active.toolkits.push(ToolkitId::Desktop);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(err_str)?;
+        return state.manager.status().await.map_err(err_str);
+    }
+
     let status = state.manager.image_status().map_err(err_str)?;
     if !status.base_ready || !status.desktop_ready {
         let app_clone = app.clone();
@@ -292,12 +391,17 @@ async fn cmd_port_add(
         auto_detected: rule.auto_detected,
         enabled: rule.enabled,
     };
-    state
+    let created_id = created.id.clone();
+    let rules = state
         .manager
         .add_port_forward(created.clone(), rule.confirm_lan)
         .await
         .map_err(err_str)?;
-    Ok(created)
+    let stored = rules
+        .into_iter()
+        .find(|r| r.id == created_id)
+        .unwrap_or(created);
+    Ok(stored)
 }
 
 #[tauri::command]
@@ -308,6 +412,19 @@ async fn cmd_port_remove(state: State<'_, AppState>, id: String) -> Result<(), S
         .await
         .map_err(err_str)?;
     Ok(())
+}
+
+#[tauri::command]
+async fn cmd_port_toggle(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<Vec<PortForwardRule>, String> {
+    state
+        .manager
+        .toggle_port_forward(&id, enabled)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -408,7 +525,7 @@ async fn cmd_capture_start(
     let resp = client
         .capture_start(&CaptureStartRequest {
             name,
-            interface: "eth0".to_string(),
+            interface: "auto".to_string(),
             bpf_filter: Some("not tcp port 7700".to_string()),
         })
         .await
@@ -484,24 +601,81 @@ async fn cmd_files_upload(
     })
 }
 
+fn write_unique_download_file(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let try_create = |p: &Path| -> std::io::Result<Option<PathBuf>> {
+        match OpenOptions::new().write(true).create_new(true).open(p) {
+            Ok(mut f) => {
+                f.write_all(bytes)?;
+                Ok(Some(p.to_path_buf()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+
+    let candidate = dir.join(file_name);
+    if let Some(saved) = try_create(&candidate).map_err(err_str)? {
+        return Ok(saved);
+    }
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let ext = Path::new(file_name).extension().and_then(|s| s.to_str());
+    for n in 1..10_000 {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let p = dir.join(next_name);
+        if let Some(saved) = try_create(&p).map_err(err_str)? {
+            return Ok(saved);
+        }
+    }
+    Err(format!(
+        "too many colliding downloads named `{file_name}` in {}",
+        dir.display()
+    ))
+}
+
 #[tauri::command]
 async fn cmd_files_download(
     state: State<'_, AppState>,
     path: String,
+    dest_path: Option<String>,
 ) -> Result<DownloadFileResult, String> {
     let client = state.manager.agent_client().map_err(err_str)?;
     let rel = normalize_guest_rel_path(&path);
     let bytes = client.download_file(&rel).await.map_err(err_str)?;
+    const MAX_HOST_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
+    if bytes.len() > MAX_HOST_DOWNLOAD_BYTES {
+        return Err(format!(
+            "downloaded file exceeds 256 MiB host safety limit ({} bytes)",
+            bytes.len()
+        ));
+    }
     let paths = state.manager.effective_paths().map_err(err_str)?;
     paths.ensure_dirs().map_err(err_str)?;
-    let file_name = Path::new(&path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download.bin");
-    let dest = paths.captures_dir().join(file_name);
-    std::fs::write(&dest, bytes).map_err(err_str)?;
-    Ok(DownloadFileResult {
-        host_path: dest.to_string_lossy().into_owned(),
+    let safe_name = sanitize_download_filename(&path)?;
+    tokio::task::spawn_blocking(move || match dest_path {
+        Some(custom) if !custom.trim().is_empty() => {
+            let p = PathBuf::from(custom.trim());
+            std::fs::write(&p, &bytes).map_err(err_str)?;
+            Ok(p)
+        }
+        _ => write_unique_download_file(&paths.captures_dir(), &safe_name, &bytes),
+    })
+    .await
+    .map_err(err_str)?
+    .map(|d| DownloadFileResult {
+        host_path: d.to_string_lossy().into_owned(),
     })
 }
 
@@ -511,10 +685,18 @@ async fn cmd_update_resources(
     vcpus: u32,
     memory_mb: u32,
 ) -> Result<VmConfig, String> {
-    let mut cfg = state.manager.load_config().map_err(err_str)?;
-    cfg.vcpus = vcpus;
-    cfg.memory_mb = memory_mb;
-    state.manager.save_config(&cfg).map_err(err_str)
+    state
+        .manager
+        .mutate_config(|cfg| {
+            cfg.vcpus = vcpus;
+            cfg.memory_mb = memory_mb;
+            if let Some(active) = cfg.active_instance_mut() {
+                active.vcpus = vcpus;
+                active.memory_mb = memory_mb;
+            }
+            Ok(())
+        })
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -539,9 +721,11 @@ async fn cmd_apt_mirror(state: State<'_, AppState>) -> Result<AptMirrorResult, S
         .await
         .map_err(err_str)?;
 
-    let mut cfg = state.manager.load_config().map_err(err_str)?;
-    cfg.apt_mirror = resp.url.clone();
-    let _ = state.manager.save_config(&cfg);
+    let mirror_url = resp.url.clone();
+    let _ = state.manager.mutate_config(|cfg| {
+        cfg.apt_mirror = mirror_url;
+        Ok(())
+    });
 
     let latency_ms = resp
         .latencies_ms
@@ -561,9 +745,16 @@ async fn cmd_network_proxy(
     state: State<'_, AppState>,
     port: Option<u16>,
 ) -> Result<ProxyResult, String> {
-    let mut cfg = state.manager.load_config().map_err(err_str)?;
-    cfg.host_proxy_port = port;
-    state.manager.save_config(&cfg).map_err(err_str)?;
+    if port == Some(0) {
+        return Err("host proxy port must be 1..=65535 (use null to disable)".to_string());
+    }
+    state
+        .manager
+        .mutate_config(|cfg| {
+            cfg.host_proxy_port = port;
+            Ok(())
+        })
+        .map_err(err_str)?;
 
     if let Ok(client) = state.manager.agent_client() {
         let resp = client
@@ -594,8 +785,267 @@ async fn cmd_export_diagnostics(state: State<'_, AppState>) -> Result<Diagnostic
     let dest = paths
         .logs_dir()
         .join(format!("ntscvm-diagnostics-{ts}.zip"));
-    let zip_path = state.manager.export_diagnostics(&dest).map_err(err_str)?;
+    let mgr = Arc::clone(&state.manager);
+    let zip_path = tokio::task::spawn_blocking(move || mgr.export_diagnostics(&dest))
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)?;
     Ok(DiagnosticsResult { zip_path })
+}
+
+#[tauri::command]
+async fn cmd_list_instances(state: State<'_, AppState>) -> Result<Vec<VmInstance>, String> {
+    state.manager.list_instances().map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_create_instance(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    distro: DistroId,
+    toolkits: Vec<ToolkitId>,
+    vcpus: u32,
+    memory_mb: u32,
+) -> Result<VmInstance, String> {
+    let app_clone = app.clone();
+    state
+        .manager
+        .create_and_provision_instance(
+            CreateInstanceRequest {
+                name,
+                distro,
+                toolkits,
+                vcpus,
+                memory_mb,
+                manifest_path: None,
+            },
+            |progress| {
+                let _ = app_clone.emit("ntscvm://download-progress", &progress);
+            },
+        )
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_switch_instance(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    state.manager.switch_instance(&id).await.map_err(err_str)?;
+    cmd_get_snapshot(state).await
+}
+
+#[tauri::command]
+async fn cmd_delete_instance(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    state.manager.delete_instance(&id).await.map_err(err_str)?;
+    cmd_get_snapshot(state).await
+}
+
+#[tauri::command]
+async fn cmd_get_desktop_credentials(
+    state: State<'_, AppState>,
+) -> Result<DesktopCredentials, String> {
+    let paths = state.manager.effective_paths().map_err(err_str)?;
+    let store = load_or_create_secrets(&paths).map_err(err_str)?;
+    Ok(DesktopCredentials {
+        username: "ntsc".to_string(),
+        vnc_password: store.vnc_password,
+        rdp_password: store.rdp_password,
+    })
+}
+
+#[tauri::command]
+async fn cmd_list_host_ssh_keys() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(discover_host_ssh_public_keys)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_update_ssh_settings(
+    state: State<'_, AppState>,
+    import_host_ssh_keys: bool,
+    custom_ssh_public_keys: Vec<String>,
+) -> Result<SshSettingsResult, String> {
+    let cleaned_custom: Vec<String> = custom_ssh_public_keys
+        .into_iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    for k in &cleaned_custom {
+        if !is_valid_ssh_public_key(k) {
+            return Err(format!("Invalid OpenSSH public key: {k}"));
+        }
+    }
+    let saved = state
+        .manager
+        .mutate_config(|cfg| {
+            cfg.import_host_ssh_keys = import_host_ssh_keys;
+            cfg.custom_ssh_public_keys = cleaned_custom;
+            Ok(())
+        })
+        .map_err(err_str)?;
+    let host_keys = tokio::task::spawn_blocking(discover_host_ssh_public_keys)
+        .await
+        .map_err(err_str)?;
+    Ok(SshSettingsResult {
+        config: saved,
+        host_keys,
+    })
+}
+
+#[tauri::command]
+async fn cmd_packages_catalog(
+    state: State<'_, AppState>,
+) -> Result<PackageCatalogResponse, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    client.package_catalog().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_packages_install(
+    state: State<'_, AppState>,
+    toolkits: Vec<String>,
+) -> Result<PackageInstallResponse, String> {
+    let client = state.manager.agent_client().map_err(err_str)?;
+    let resp = client
+        .install_packages(&PackageInstallRequest {
+            toolkits: toolkits.clone(),
+        })
+        .await
+        .map_err(err_str)?;
+    if resp.exit_code == 0 {
+        let toolkits_owned = toolkits.clone();
+        let _ = state.manager.mutate_config(|cfg| {
+            let installed_desktop = toolkits_owned.iter().any(|t| t == "desktop");
+            if installed_desktop {
+                cfg.tier = ImageTier::Desktop;
+            }
+            if let Some(active) = cfg.active_instance_mut() {
+                for t in &toolkits_owned {
+                    let parsed = match t.as_str() {
+                        "net_core" => Some(ToolkitId::NetCore),
+                        "packet_sec" => Some(ToolkitId::PacketSec),
+                        "web_lab" => Some(ToolkitId::WebLab),
+                        "dev_build" => Some(ToolkitId::DevBuild),
+                        "desktop" => Some(ToolkitId::Desktop),
+                        _ => None,
+                    };
+                    if let Some(kit) = parsed
+                        && !active.toolkits.contains(&kit)
+                    {
+                        active.toolkits.push(kit);
+                    }
+                }
+                if installed_desktop {
+                    active.tier = ImageTier::Desktop;
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(resp)
+}
+
+#[cfg(windows)]
+fn run_powershell_dialog(script: &str, envs: &[(&str, &str)]) -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = windows_system_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(ps);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .output()
+        .map_err(|e| format!("failed to launch file dialog: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(path))
+    }
+}
+
+#[cfg(not(windows))]
+fn run_powershell_dialog(_script: &str, _envs: &[(&str, &str)]) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[tauri::command]
+async fn cmd_pick_file(
+    title: Option<String>,
+    filter: Option<String>,
+) -> Result<Option<String>, String> {
+    let t = title.unwrap_or_else(|| "Select File".to_string());
+    let f =
+        filter.unwrap_or_else(|| "QCOW2 Images (*.qcow2)|*.qcow2|All Files (*.*)|*.*".to_string());
+    const SCRIPT: &str = "\
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.OpenFileDialog; \
+        $d.Title = $env:NTSCVM_DLG_TITLE; \
+        $d.Filter = $env:NTSCVM_DLG_FILTER; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+    tokio::task::spawn_blocking(move || {
+        run_powershell_dialog(
+            SCRIPT,
+            &[("NTSCVM_DLG_TITLE", &t), ("NTSCVM_DLG_FILTER", &f)],
+        )
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
+async fn cmd_pick_folder(title: Option<String>) -> Result<Option<String>, String> {
+    let t = title.unwrap_or_else(|| "Select Folder".to_string());
+    const SCRIPT: &str = "\
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+        $d.Description = $env:NTSCVM_DLG_TITLE; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+    tokio::task::spawn_blocking(move || run_powershell_dialog(SCRIPT, &[("NTSCVM_DLG_TITLE", &t)]))
+        .await
+        .map_err(err_str)?
+}
+
+#[tauri::command]
+async fn cmd_save_file(default_name: String) -> Result<Option<String>, String> {
+    const SCRIPT: &str = "\
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.SaveFileDialog; \
+        $d.FileName = $env:NTSCVM_DLG_FILENAME; \
+        $d.Filter = 'All Files (*.*)|*.*'; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+    tokio::task::spawn_blocking(move || {
+        run_powershell_dialog(SCRIPT, &[("NTSCVM_DLG_FILENAME", &default_name)])
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
+async fn cmd_open_url(url: String) -> Result<(), String> {
+    let validated = validate_localhost_url(&url)?;
+    shell_open_url(&validated).map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_open_folder(path: String) -> Result<(), String> {
+    shell_open_folder(&path).map_err(err_str)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -625,10 +1075,12 @@ pub fn run() {
             cmd_upgrade_to_desktop,
             cmd_port_add,
             cmd_port_remove,
+            cmd_port_toggle,
             cmd_open_external_ssh,
             cmd_desktop_start,
             cmd_desktop_stop,
             cmd_open_rdp,
+            cmd_get_desktop_credentials,
             cmd_guest_exec,
             cmd_capture_start,
             cmd_capture_stop,
@@ -640,24 +1092,46 @@ pub fn run() {
             cmd_apt_mirror,
             cmd_network_proxy,
             cmd_export_diagnostics,
+            cmd_list_instances,
+            cmd_create_instance,
+            cmd_switch_instance,
+            cmd_delete_instance,
+            cmd_list_host_ssh_keys,
+            cmd_update_ssh_settings,
+            cmd_packages_catalog,
+            cmd_packages_install,
+            cmd_pick_file,
+            cmd_pick_folder,
+            cmd_save_file,
+            cmd_open_url,
+            cmd_open_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building NtscVM-Cage Tauri application");
 
-    let shutdown_done = Arc::new(AtomicBool::new(false));
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let shutdown_complete = Arc::new(AtomicBool::new(false));
     app.run(move |app_handle, event| {
-        if let RunEvent::ExitRequested { .. } = event
-            && !shutdown_done.swap(true, Ordering::SeqCst)
-        {
-            let state = app_handle.state::<AppState>();
-            let mgr = Arc::clone(&state.manager);
-            tauri::async_runtime::block_on(async move {
-                if let Ok(rt) = mgr.status().await
-                    && rt.state.is_active()
-                {
-                    let _ = mgr.stop().await;
-                }
-            });
+        if let RunEvent::ExitRequested { api, .. } = event {
+            if shutdown_complete.load(Ordering::SeqCst) {
+                return;
+            }
+            api.prevent_exit();
+            if !shutdown_started.swap(true, Ordering::SeqCst) {
+                let state = app_handle.state::<AppState>();
+                let mgr = Arc::clone(&state.manager);
+                let handle = app_handle.clone();
+                let done_flag = Arc::clone(&shutdown_complete);
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(rt) = mgr.status().await
+                        && rt.state.is_active()
+                    {
+                        let _ = mgr.stop().await;
+                    }
+                    done_flag.store(true, Ordering::SeqCst);
+                    handle.exit(0);
+                });
+            }
         }
     });
 }

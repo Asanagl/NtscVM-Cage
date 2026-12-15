@@ -13,7 +13,7 @@ from typing import Any
 INTERNAL_EXCLUDED_PORTS = frozenset({7700, 5901})
 
 
-@dataclass(slots=True)
+@dataclass
 class CpuSample:
     """Snapshot of /proc/stat CPU jiffies."""
 
@@ -21,16 +21,32 @@ class CpuSample:
     total: int
 
 
-def detect_primary_interface(sys_net_root: Path = Path("/sys/class/net")) -> str:
-    """Return 'eth0' if present, else the first non-loopback NIC, else 'eth0'."""
+def detect_primary_interface(
+    sys_net_root: Path = Path("/sys/class/net"),
+    proc_root: Path = Path("/proc"),
+) -> str:
+    """Return default-route NIC if found in /proc/net/route, else eth0, else first non-loopback NIC."""
+    route_file = proc_root / "net" / "route"
+    if route_file.is_file():
+        try:
+            for line in route_file.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 2 and cols[1] == "00000000" and cols[0] != "lo":
+                    if not sys_net_root.is_dir() or (sys_net_root / cols[0]).is_dir():
+                        return cols[0]
+        except OSError:
+            pass
     if (sys_net_root / "eth0").is_dir():
         return "eth0"
     if sys_net_root.is_dir():
-        candidates = sorted(
-            p.name for p in sys_net_root.iterdir() if p.is_dir() and p.name != "lo"
-        )
-        if candidates:
-            return candidates[0]
+        try:
+            candidates = sorted(
+                p.name for p in sys_net_root.iterdir() if p.is_dir() and p.name != "lo"
+            )
+            if candidates:
+                return candidates[0]
+        except OSError:
+            pass
     return "eth0"
 
 
@@ -107,12 +123,19 @@ class MetricsCollector:
         }
 
     def read_net_counters(self, interface: str | None = None) -> dict[str, Any]:
-        iface = interface or detect_primary_interface(self.sys_net_root)
+        iface = interface or detect_primary_interface(self.sys_net_root, self.proc_root)
         stats_dir = self.sys_net_root / iface / "statistics"
         rx_path = stats_dir / "rx_bytes"
         tx_path = stats_dir / "tx_bytes"
-        rx_bytes = int(rx_path.read_text().strip()) if rx_path.is_file() else 0
-        tx_bytes = int(tx_path.read_text().strip()) if tx_path.is_file() else 0
+        rx_bytes = 0
+        tx_bytes = 0
+        try:
+            if rx_path.is_file():
+                rx_bytes = int(rx_path.read_text(encoding="utf-8", errors="replace").strip() or "0")
+            if tx_path.is_file():
+                tx_bytes = int(tx_path.read_text(encoding="utf-8", errors="replace").strip() or "0")
+        except (OSError, ValueError):
+            pass
         return {"interface": iface, "rx_bytes": rx_bytes, "tx_bytes": tx_bytes}
 
     def discover_listening_ports(
@@ -194,20 +217,24 @@ def _map_socket_inodes(proc_root: Path) -> dict[str, tuple[int, str]]:
     mapping: dict[str, tuple[int, str]] = {}
     if not proc_root.is_dir():
         return mapping
-    for entry in proc_root.iterdir():
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return mapping
+    for entry in entries:
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         comm_path = entry / "comm"
         fd_dir = entry / "fd"
-        if not fd_dir.is_dir():
-            continue
-        comm = (
-            comm_path.read_text(encoding="utf-8", errors="replace").strip()
-            if comm_path.is_file()
-            else "unknown"
-        )
         try:
+            if not fd_dir.is_dir():
+                continue
+            comm = (
+                comm_path.read_text(encoding="utf-8", errors="replace").strip()
+                if comm_path.is_file()
+                else "unknown"
+            )
             for fd in fd_dir.iterdir():
                 try:
                     target = os.readlink(fd)

@@ -1,0 +1,143 @@
+name: Release Windows Artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.2; defaults to current tag ref)"
+        required: false
+        default: ""
+      overwrite_release:
+        description: "Overwrite existing GitHub Release assets if release already exists"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Package Windows Release (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "${{ github.ref_name }}"
+          }
+          $ver = $tag.TrimStart("v")
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            $ver = (node -e "console.log(require('./app/ui/package.json').version)").Trim()
+            if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq "main") {
+              $tag = "v$ver"
+            }
+          }
+          $ver4 = "$ver.0"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ver4=$ver4" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved tag=$tag ver=$ver ver4=$ver4"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: app/ui/pnpm-lock.yaml
+
+      - name: Fetch and verify QEMU runtime
+        run: cargo run -p xtask -- fetch-runtime
+
+      - name: Build release CLI (ntscvm.exe)
+        run: cargo build --release -p ntscvm-cli
+
+      - name: Install UI dependencies
+        run: pnpm --dir app/ui install --frozen-lockfile
+
+      - name: Build Tauri NSIS installer
+        run: node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis
+
+      - name: Package Portable, MSIX (dev self-signed), and QEMU runtime
+        shell: pwsh
+        run: |
+          cargo run -p xtask -- package-portable --version "${{ steps.ver.outputs.ver }}"
+          cargo run -p xtask -- package-msix --version "${{ steps.ver.outputs.ver4 }}" --self-sign-dev
+          cargo run -p xtask -- package-qemu-runtime
+
+      - name: Stage release assets and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.ver }}"
+          $stage = "dist-release"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/NtscVM-Cage_${ver}_x64-setup.exe"
+          $portable = Get-Item "target/bundle/portable/NtscVM-Cage_v${ver}_x64-portable.zip"
+          $msix = Get-Item "target/bundle/msix/NtscVM-Cage_${ver}_x64.msix"
+          $qemu = Get-Item "target/bundle/qemu-windows-amd64-*.zip" | Select-Object -First 1
+          $manifest = Get-Item "images-manifest.json"
+
+          $files = @($nsis, $portable, $msix, $qemu, $manifest)
+          $lines = @()
+          foreach ($f in $files) {
+            Copy-Item $f.FullName (Join-Path $stage $f.Name) -Force
+            $hash = (Get-FileHash (Join-Path $stage $f.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "$hash  $($f.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $stage "SHA256SUMS.txt"), $lines, (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content (Join-Path $stage "SHA256SUMS.txt")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntscvm-cage-${{ steps.ver.outputs.tag }}-windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $overwrite = "${{ inputs.overwrite_release }}" -eq "true"
+          $files = Get-ChildItem "dist-release" -File | ForEach-Object { $_.FullName }
+
+          $existingCount = 0
+          $exists = $false
+          try {
+            $jsonCount = gh release view $tag --json assets --jq '.assets | length' 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $exists = $true
+              $existingCount = [int]$jsonCount
+            }
+          } catch {
+            $exists = $false
+          }
+
+          if (-not $exists) {
+            gh release create $tag @files --title "NtscVM-Cage $tag" --generate-notes
+          } elseif ($overwrite) {
+            gh release upload $tag @files --clobber
+          } elseif ($existingCount -gt 0) {
+            Write-Host "Release $tag already exists with $existingCount asset(s); skipping clobber (rerun with overwrite_release=true to replace)."
+          } else {
+            gh release upload $tag @files
+          }

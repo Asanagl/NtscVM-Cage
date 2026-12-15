@@ -45,13 +45,15 @@ export function reconcileSnapshot(prev: AppSnapshot | null, next: AppSnapshot): 
   const runtime = keep(prev.runtime, next.runtime);
   const health = keep(prev.health, next.health);
   const host = keep(prev.host ?? null, next.host ?? null);
+  const install_drive = keep(prev.install_drive ?? null, next.install_drive ?? null);
   if (
     config === prev.config &&
     runtime === prev.runtime &&
     health === prev.health &&
-    host === (prev.host ?? null)
+    host === (prev.host ?? null) &&
+    install_drive === (prev.install_drive ?? null)
   ) {
     return prev;
   }
-  return { config, runtime, health, host };
+  return { config, runtime, health, host, install_drive };
 }

@@ -13,6 +13,22 @@ class PathTraversalError(ValueError):
     """Raised when a requested path escapes the configured home root."""
 
 
+class UploadTooLargeError(ValueError):
+    """Raised when an uploaded file exceeds the configured maximum size."""
+
+
+def sanitize_upload_filename(raw_name: str) -> str:
+    """Validate and extract a strict single-segment upload filename."""
+    if not raw_name or "\x00" in raw_name or any(ord(c) < 32 for c in raw_name):
+        raise PathTraversalError("Upload filename contains invalid characters")
+    if "/" in raw_name or "\\" in raw_name:
+        raise PathTraversalError(f"Path separators are not permitted in upload filename: {raw_name!r}")
+    name = raw_name.strip()
+    if name in ("", ".", ".."):
+        raise PathTraversalError(f"Invalid upload filename: {raw_name!r}")
+    return name
+
+
 def chown_ntsc(path: Path, recursive: bool = False) -> None:
     """Set ownership to ntsc:ntsc when running on POSIX with ntsc user."""
     if os.name != "posix":
@@ -54,11 +70,23 @@ def _strip_home_prefix(rel_path: str) -> str:
 
 
 def resolve_safe_path(root: Path, rel_path: str) -> Path:
-    """Resolve rel_path strictly inside root, rejecting traversal attempts."""
+    """Resolve rel_path strictly inside root, rejecting traversal and symlink escapes."""
     resolved_root = root.resolve()
     cleaned = _strip_home_prefix(rel_path)
     if not cleaned:
         return resolved_root
+
+    cur = resolved_root
+    for part in Path(cleaned).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise PathTraversalError(f"Parent traversal not permitted: {rel_path}")
+        cur = cur / part
+        if cur.is_symlink():
+            resolved_link = cur.resolve()
+            if not resolved_link.is_relative_to(resolved_root):
+                raise PathTraversalError(f"Symlink escapes root directory: {rel_path}")
 
     candidate = (resolved_root / cleaned).resolve()
     if not candidate.is_relative_to(resolved_root):
@@ -129,6 +157,8 @@ def write_uploaded_file(root: Path, rel_path: str, data: bytes) -> dict[str, Any
     target = resolve_safe_path(resolved_root, rel_path)
     if target == resolved_root:
         raise ValueError("Target file path cannot be the root directory")
+    if target.is_dir():
+        raise IsADirectoryError(f"Target path is a directory: {rel_path}")
 
     # Track newly created parent directories so we can chown them to ntsc:ntsc
     missing_parents: list[Path] = []
@@ -155,4 +185,54 @@ def write_uploaded_file(root: Path, rel_path: str, data: bytes) -> dict[str, Any
     return {
         "path": target.relative_to(resolved_root).as_posix(),
         "size": len(data),
+    }
+
+
+async def stream_uploaded_part(
+    root: Path,
+    rel_path: str,
+    part: Any,
+    max_bytes: int = 256 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Stream an aiohttp multipart body to disk in 64 KiB chunks with strict size bound."""
+    resolved_root = root.resolve()
+    target = resolve_safe_path(resolved_root, rel_path)
+    if target == resolved_root:
+        raise ValueError("Target file path cannot be the root directory")
+    if target.is_dir():
+        raise IsADirectoryError(f"Target path is a directory: {rel_path}")
+
+    missing_parents: list[Path] = []
+    cur = target.parent
+    while cur != resolved_root and not cur.exists():
+        missing_parents.append(cur)
+        cur = cur.parent
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for parent in reversed(missing_parents):
+        chown_ntsc(parent)
+
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.upload.tmp")
+    total = 0
+    try:
+        with tmp.open("wb") as fh:
+            while True:
+                chunk = await part.read_chunk(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise UploadTooLargeError(f"Uploaded file exceeds {max_bytes} byte limit")
+                fh.write(chunk)
+        chown_ntsc(tmp)
+        os.replace(tmp, target)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+    chown_ntsc(target)
+    return {
+        "path": target.relative_to(resolved_root).as_posix(),
+        "size": total,
     }

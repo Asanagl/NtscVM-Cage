@@ -70,6 +70,36 @@ pub fn allocate_ephemeral_port(protocol: Protocol, bind_addr: &str) -> CoreResul
     }
 }
 
+/// Allocate `count` distinct ephemeral TCP ports on `bind_addr`, avoiding `excluded` ports,
+/// by holding all OS listeners open simultaneously before returning them.
+pub fn allocate_distinct_ephemeral_ports(
+    bind_addr: &str,
+    count: usize,
+    excluded: &[u16],
+) -> CoreResult<Vec<u16>> {
+    let mut held = Vec::new();
+    let mut ports = Vec::with_capacity(count);
+    let mut attempts = 0usize;
+    while ports.len() < count {
+        attempts += 1;
+        if attempts > count * 16 + 32 {
+            return Err(CoreError::Io(std::io::Error::other(
+                "failed to allocate distinct ephemeral ports",
+            )));
+        }
+        let listener = StdTcpListener::bind((bind_addr, 0)).map_err(CoreError::Io)?;
+        let port = listener.local_addr().map_err(CoreError::Io)?.port();
+        if excluded.contains(&port) || ports.contains(&port) {
+            // Keep listener open temporarily so the OS picks a different port next iteration.
+            held.push(listener);
+            continue;
+        }
+        held.push(listener);
+        ports.push(port);
+    }
+    Ok(ports)
+}
+
 /// Return `preferred_port` if available on `bind_addr`, otherwise suggest an OS-allocated free port.
 pub fn check_or_suggest_port(
     protocol: Protocol,
@@ -467,6 +497,7 @@ impl QmpClient {
 
     /// Dynamically add a SLIRP port forwarding rule without pre-probing the host socket.
     pub async fn hostfwd_add_unchecked(&self, rule: &PortForwardRule) -> CoreResult<()> {
+        crate::config::validate_bind_addr(&rule.bind_addr)?;
         let cmd = rule.to_qmp_hostfwd_add(&self.netdev_id);
         let output = self.human_monitor_command(&cmd).await?;
         let trimmed = output.trim();
@@ -491,6 +522,7 @@ impl QmpClient {
 
     /// Dynamically remove an active SLIRP port forwarding rule via QMP `hostfwd_remove`.
     pub async fn hostfwd_remove(&self, rule: &PortForwardRule) -> CoreResult<()> {
+        crate::config::validate_bind_addr(&rule.bind_addr)?;
         let cmd = rule.to_qmp_hostfwd_remove(&self.netdev_id);
         let output = self.human_monitor_command(&cmd).await?;
         let trimmed = output.trim();

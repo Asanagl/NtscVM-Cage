@@ -5,15 +5,18 @@ import { isTauriRuntime } from '../lib/ipc';
 
 export interface NoVncCanvasHandle {
   sendCtrlAltDel: () => void;
-  sendClipboard: (text: string) => void;
+  clipboardPaste: (text: string) => void;
   setScaleViewport: (scale: boolean) => void;
 }
 
 interface NoVncCanvasProps {
   wsUrl: string | null;
+  password?: string;
+  reconnectKey?: number;
   connected: boolean;
   scaleViewport: boolean;
-  onConnectionChange?: (state: 'connected' | 'disconnected') => void;
+  onConnectionChange?: (state: 'idle' | 'connecting' | 'connected' | 'disconnected') => void;
+  onError?: (message: string | null) => void;
 }
 
 interface RfbLike {
@@ -22,27 +25,33 @@ interface RfbLike {
   sendCtrlAltDel: () => void;
   clipboardPasteFrom: (text: string) => void;
   disconnect: () => void;
-  addEventListener: (event: string, cb: () => void) => void;
+  addEventListener: (event: string, cb: (evt?: unknown) => void) => void;
 }
 
 export const NoVncCanvas = React.memo(
   React.forwardRef<NoVncCanvasHandle, NoVncCanvasProps>(
-    ({ wsUrl, connected, scaleViewport, onConnectionChange }, ref) => {
+    (
+      { wsUrl, password, reconnectKey = 0, connected, scaleViewport, onConnectionChange, onError },
+      ref
+    ) => {
       const { t } = useTranslation();
       const hostRef = useRef<HTMLDivElement | null>(null);
       const rfbRef = useRef<RfbLike | null>(null);
       const scaleRef = useRef(scaleViewport);
       scaleRef.current = scaleViewport;
+
       const onConnRef = useRef(onConnectionChange);
       onConnRef.current = onConnectionChange;
+      const onErrorRef = useRef(onError);
+      onErrorRef.current = onError;
 
-      const [status, setStatus] = useState<'idle' | 'connected' | 'error'>('idle');
+      const [rfbReady, setRfbReady] = useState(false);
 
       useImperativeHandle(ref, () => ({
         sendCtrlAltDel: () => {
           rfbRef.current?.sendCtrlAltDel();
         },
-        sendClipboard: (text: string) => {
+        clipboardPaste: (text: string) => {
           rfbRef.current?.clipboardPasteFrom(text);
         },
         setScaleViewport: (scale: boolean) => {
@@ -53,51 +62,86 @@ export const NoVncCanvas = React.memo(
       }));
 
       useEffect(() => {
-        if (!connected || !wsUrl || !hostRef.current) {
+        if (!connected || !wsUrl || !hostRef.current || (isTauriRuntime() && !password)) {
           rfbRef.current?.disconnect();
           rfbRef.current = null;
-          setStatus('idle');
+          setRfbReady(false);
+          onConnRef.current?.('idle');
           return;
         }
 
         if (!isTauriRuntime()) {
-          setStatus('connected');
+          setRfbReady(false);
+          onErrorRef.current?.(null);
           onConnRef.current?.('connected');
           return;
         }
 
-        let cancelled = false;
+        let disposed = false;
+        onConnRef.current?.('connecting');
+        onErrorRef.current?.(null);
+
         (async () => {
           try {
             const mod = await import('@novnc/novnc');
-            if (cancelled || !hostRef.current) return;
-            const RfbCtor = mod.default;
-            const rfb = new RfbCtor(hostRef.current, wsUrl);
+            if (disposed || !hostRef.current) return;
+            const RfbCtor = (mod.default ?? mod) as unknown as new (
+              target: HTMLElement,
+              url: string,
+              options?: { credentials?: { password?: string } }
+            ) => RfbLike;
+            const opts = password ? { credentials: { password } } : undefined;
+            const rfb = new RfbCtor(hostRef.current, wsUrl, opts);
             rfb.scaleViewport = scaleRef.current;
             rfb.resizeSession = true;
             rfb.addEventListener('connect', () => {
-              setStatus('connected');
-              onConnRef.current?.('connected');
+              if (!disposed) {
+                setRfbReady(true);
+                onErrorRef.current?.(null);
+                onConnRef.current?.('connected');
+              }
             });
-            rfb.addEventListener('disconnect', () => {
-              setStatus('idle');
-              onConnRef.current?.('disconnected');
+            rfb.addEventListener('securityfailure', (evt?: unknown) => {
+              if (!disposed) {
+                const detail = (evt as { detail?: { reason?: string } } | undefined)?.detail;
+                onErrorRef.current?.(detail?.reason || 'VNC security authentication failed');
+                setRfbReady(false);
+                onConnRef.current?.('disconnected');
+              }
+            });
+            rfb.addEventListener('credentialsrequired', () => {
+              if (!disposed) {
+                onErrorRef.current?.('VNC credentials missing or rejected');
+                setRfbReady(false);
+                onConnRef.current?.('disconnected');
+              }
+            });
+            rfb.addEventListener('disconnect', (evt?: unknown) => {
+              if (!disposed) {
+                const detail = (evt as { detail?: { clean?: boolean } } | undefined)?.detail;
+                if (detail && detail.clean === false) {
+                  onErrorRef.current?.('VNC connection closed unexpectedly');
+                }
+                setRfbReady(false);
+                onConnRef.current?.('disconnected');
+              }
             });
             rfbRef.current = rfb;
-          } catch {
-            if (!cancelled) {
-              setStatus('error');
+          } catch (err) {
+            if (!disposed) {
+              setRfbReady(false);
+              onErrorRef.current?.(err instanceof Error ? err.message : String(err));
               onConnRef.current?.('disconnected');
             }
           }
         })();
 
         return () => {
-          cancelled = true;
+          disposed = true;
           rfbRef.current?.disconnect();
           rfbRef.current = null;
         };
-      }, [wsUrl, connected]);
+      }, [wsUrl, password, reconnectKey, connected]);
 
       useEffect(() => {
         if (rfbRef.current) {
@@ -106,33 +150,20 @@ export const NoVncCanvas = React.memo(
       }, [scaleViewport]);
 
       return (
-        <div className="novnc-stage">
+        <div
+          className="novnc-stage"
+          style={{
+            borderRadius: 'var(--radius-md)',
+          }}
+        >
           <div ref={hostRef} className="novnc-host" />
-          {(!connected || !isTauriRuntime()) && (
+
+          {!rfbReady && (
             <div className="novnc-overlay">
-              <div
-                style={{
-                  width: 48,
-                  height: 48,
-                  borderRadius: 12,
-                  border: '1px solid #3f3f46',
-                  background: '#111113',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: '#e4e4e7',
-                }}
-              >
-                <MonitorPlay size={22} />
+              <MonitorPlay size={40} style={{ color: 'var(--accent-blue)' }} />
+              <div style={{ fontSize: 13, fontWeight: 600 }}>
+                {connected ? wsUrl ?? 'ws://127.0.0.1:16080' : t('desktop.statusIdle')}
               </div>
-              <strong>
-                {status === 'connected'
-                  ? `${t('desktop.vncConnected')} (${wsUrl ?? 'ws://127.0.0.1:16080'})`
-                  : t('desktop.vncDisconnected')}
-              </strong>
-              <span className="mono" style={{ fontSize: 12, maxWidth: 420 }}>
-                XFCE4 · TigerVNC (:5901) + websockify (:6080) · Wireshark &amp; Firefox ESR
-              </span>
             </div>
           )}
         </div>

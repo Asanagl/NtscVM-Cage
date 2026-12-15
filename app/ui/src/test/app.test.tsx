@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import '../i18n';
 import { setAppLanguage } from '../i18n';
+import { useSafeTimeout } from '../hooks/useSafeTimeout';
+import { useSyncedDraft } from '../hooks/useSyncedDraft';
 import { useVmSnapshot } from '../hooks/useVmSnapshot';
 import { bytesToBase64, isValidPort } from '../lib/encoding';
 import {
@@ -15,19 +17,25 @@ import { reconcileSnapshot } from '../lib/snapshot';
 import { applyTheme, THEME_STORAGE_KEY } from '../lib/theme';
 import App from '../App';
 
-describe('NtscVM-Cage v0.1.1 UI, Hooks & IPC Suite', () => {
-  beforeEach(() => {
-    window.localStorage.removeItem(THEME_STORAGE_KEY);
-    applyTheme('light');
-    resetMockState();
-    setAppLanguage('zh-CN');
-  });
+const tsxSources = import.meta.glob<string>(
+  ['../App.tsx', '../components/*.tsx', '../pages/*.tsx'],
+  { query: '?raw', import: 'default', eager: true }
+);
 
-  afterEach(() => {
+describe('NtscVM-Cage v0.1.2 UI, Hooks & IPC Suite', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    applyTheme('light');
+    setAppLanguage('en-US');
+    resetMockState();
     vi.restoreAllMocks();
   });
 
-  it('builds valid Agent PTY / noVNC WebSocket URLs, presets, encoding and snapshot sharing', async () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('builds valid Agent PTY / noVNC WebSocket URLs, presets, encoding and snapshot sharing', () => {
     const ptyUrl = ipc.getPtyWsUrl({
       state: 'Running',
       tier: 'base',
@@ -46,7 +54,7 @@ describe('NtscVM-Cage v0.1.1 UI, Hooks & IPC Suite', () => {
       tier: 'desktop',
       accel: 'whpx',
       agent_port: 17700,
-      agent_token: 'tok',
+      agent_token: 'abc',
       novnc_port: 16080,
       rdp_port: 13389,
       ssh_port: 2222,
@@ -56,358 +64,467 @@ describe('NtscVM-Cage v0.1.1 UI, Hooks & IPC Suite', () => {
 
     expect(makePresetRule('http')).toMatchObject({
       protocol: 'tcp',
-      bind_addr: '127.0.0.1',
       host_port: 8080,
       guest_port: 80,
+      bind_addr: '127.0.0.1',
     });
     expect(formatBytes(1536)).toBe('1.5 KB');
     expect(formatUptime(3665)).toBe('1h 1m 5s');
 
-    // Chunked base64 encoder across multiple 32 KiB chunks
     const payload = new Uint8Array(70_000);
     for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
     const encoded = bytesToBase64(payload);
     expect(atob(encoded).length).toBe(payload.length);
     expect(atob(encoded).charCodeAt(65_537)).toBe(65_537 & 0xff);
 
-    // Strict port validator
     expect(isValidPort(1)).toBe(true);
     expect(isValidPort(65535)).toBe(true);
     expect(isValidPort(0)).toBe(false);
     expect(isValidPort(65536)).toBe(false);
     expect(isValidPort(80.5)).toBe(false);
     expect(isValidPort(Number.NaN)).toBe(false);
-
-    // Snapshot structural sharing returns identical reference when unchanged
-    const first = await ipc.getSnapshot();
-    const clone = structuredClone(first);
-    expect(reconcileSnapshot(first, clone)).toBe(first);
   });
 
-  it('renders Caged Tux BrandLogo, version v0.1.1, collapsible sidebar, and Light/Dark theme toggle', async () => {
-    setAppLanguage('en-US');
-    render(<App initialPage="overview" />);
+  it('preserves identity in reconcileSnapshot and detects install_drive updates', async () => {
+    const snap = await ipc.getSnapshot();
+    const clone = JSON.parse(JSON.stringify(snap));
+    expect(reconcileSnapshot(snap, clone)).toBe(snap);
 
-    await waitFor(() => {
-      expect(screen.getByText(/Overview & Live Network Topology/)).toBeInTheDocument();
+    const moved = {
+      ...clone,
+      install_drive: {
+        ...clone.install_drive,
+        exe_drive: 'D:',
+        on_system_drive: false,
+      },
+    };
+    const reconciled = reconcileSnapshot(snap, moved);
+    expect(reconciled).not.toBe(snap);
+    expect(reconciled.install_drive?.on_system_drive).toBe(false);
+  });
+
+  it('renders BrandLogo, collapsible sidebar, instance switcher, and Light/Dark theme toggle', async () => {
+    resetMockState({
+      config: {
+        active_instance_id: 'default',
+        instances: [
+          {
+            id: 'default',
+            name: 'Debian Lab',
+            distro: 'debian13',
+            tier: 'base',
+            toolkits: ['net_core'],
+            vcpus: 2,
+            memory_mb: 1536,
+            provisioned: true,
+            legacy_prebuilt: true,
+            created_at: '2026-12-15T00:00:00Z',
+          },
+          {
+            id: 'ubuntu-1',
+            name: 'Ubuntu Lab',
+            distro: 'ubuntu2404',
+            tier: 'base',
+            toolkits: ['net_core', 'web_lab'],
+            vcpus: 2,
+            memory_mb: 2048,
+            provisioned: true,
+            legacy_prebuilt: false,
+            created_at: '2026-12-15T01:00:00Z',
+          },
+        ],
+      },
+      runtime: { state: 'Stopped' },
     });
 
-    // Version v0.1.1 in sidebar header
-    expect(screen.getByText('v0.1.1')).toBeInTheDocument();
+    const switchSpy = vi.spyOn(ipc, 'switchInstance');
+    render(<App />);
 
-    // Square vertical-bar cage + sitting Linux Penguin SVG logo (desktop 48x48 + mobile 32x32)
-    const desktopLogo = screen.getByTestId('brand-logo');
-    const mobileLogo = screen.getByTestId('brand-logo-sm');
-    expect(desktopLogo.querySelector('svg')).toHaveAttribute('viewBox', '0 0 128 128');
-    expect(desktopLogo.querySelector('svg')).toHaveAttribute('width', '100%');
-    expect(mobileLogo.querySelector('svg')).toHaveAttribute('width', '100%');
-    expect(desktopLogo.innerHTML.toLowerCase()).toContain('#fbbf24');
-    expect(desktopLogo.querySelector('clipPath')?.id).not.toBe(
-      mobileLogo.querySelector('clipPath')?.id
-    );
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Overview' })).toBeInTheDocument();
+    });
 
-    // Default theme is light; toggling persists dark -> light in localStorage and data-theme
-    expect(document.documentElement.dataset.theme).toBe('light');
-    const themeBtn = screen.getByRole('button', { name: /Toggle Light\/Dark theme/i });
-    fireEvent.click(themeBtn);
+    const logo = screen.getByTestId('brand-logo-sm');
+    expect(logo.querySelector('svg')).toHaveAttribute('viewBox', '0 0 128 128');
+
+    const sidebar = screen.getByRole('complementary', { name: 'NtscVM Cage' });
+    expect(sidebar).toHaveAttribute('data-collapsed', 'false');
+
+    const instSelect = screen.getByLabelText('Switch VM instance') as HTMLSelectElement;
+    fireEvent.change(instSelect, { target: { value: 'ubuntu-1' } });
+    await waitFor(() => {
+      expect(switchSpy).toHaveBeenCalledWith('ubuntu-1');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle theme' }));
     await waitFor(() => {
       expect(document.documentElement.dataset.theme).toBe('dark');
       expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
     });
-    fireEvent.click(themeBtn);
-    await waitFor(() => {
-      expect(document.documentElement.dataset.theme).toBe('light');
-      expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light');
-    });
 
-    // Sidebar collapse & expand
-    const sidebar = screen.getByLabelText('Sidebar Navigation');
-    expect(sidebar).toHaveAttribute('data-collapsed', 'false');
-
-    const collapseBtn = screen.getByRole('button', { name: /Collapse sidebar/i });
-    fireEvent.click(collapseBtn);
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }));
     expect(sidebar).toHaveAttribute('data-collapsed', 'true');
-    expect(sidebar.className).toContain('collapsed');
-
-    const expandBtn = screen.getByRole('button', { name: /Expand sidebar/i });
-    fireEvent.click(expandBtn);
-    expect(sidebar).toHaveAttribute('data-collapsed', 'false');
-    expect(sidebar.className).not.toContain('collapsed');
   });
 
-  it('renders OverviewPage with HostFootprintCard, real disk_total_gb, topology, and ZH/EN switch', async () => {
+  it('shows non-C drive warning banner with consequences and renders Overview telemetry & Reset dialog', async () => {
     resetMockState({
-      health: { disk_used_gb: 6.4, disk_total_gb: 64.0 },
+      install_drive: {
+        exe_path: 'E:\\Tools\\NtscVM-Cage\\NtscVM-Cage.exe',
+        exe_drive: 'E:',
+        system_drive: 'C:',
+        on_system_drive: false,
+        storage_drive: 'E:',
+      },
+      health: { disk_total_gb: 64.0, primary_interface: 'enp0s3' },
       host: {
         logical_cores: 16,
-        cpu_total_percent: 28.5,
+        cpu_total_percent: 25.0,
         qemu_cpu_percent: 4.5,
         ram_total_mb: 32_768,
-        ram_used_mb: 12_288,
+        ram_used_mb: 10_000,
         qemu_ram_mb: 1024,
       },
     });
-    render(<App initialPage="overview" />);
-
-    await waitFor(() => {
-      expect(screen.getByText(/总览与实时网络透视/)).toBeInTheDocument();
-    });
-    expect(screen.getAllByText(/10\.0\.2\.2/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/10\.0\.2\.3/).length).toBeGreaterThan(0);
-    expect(screen.getByText(/10\.0\.2\.15\/24/)).toBeInTheDocument();
-    // Real health.disk_total_gb (64 GB), not hardcoded 32 GB
-    expect(screen.getByText('/ 64 GB')).toBeInTheDocument();
-
-    // Windows Host comparison card in zh-CN
-    expect(screen.getByText(/Windows 宿主机占用对比/)).toBeInTheDocument();
-    expect(screen.getByText(/负载充裕/)).toBeInTheDocument();
-    expect(screen.getByText(/QEMU 进程: 4\.5%/)).toBeInTheDocument();
-
-    // Switch language to English
-    fireEvent.click(screen.getByRole('button', { name: 'EN' }));
-    await waitFor(() => {
-      expect(screen.getByText(/Overview & Live Network Topology/)).toBeInTheDocument();
-    });
-    expect(screen.getByText(/Windows Host Resource Comparison/)).toBeInTheDocument();
-    expect(screen.getByText(/Headroom Ample/)).toBeInTheDocument();
-    expect(screen.getByText(/Host Total CPU \(16 Threads\)/)).toBeInTheDocument();
-  });
-
-  it('shows High Load badge on HostFootprintCard and preserves capture-stop banner after refresh', async () => {
-    resetMockState({
-      host: {
-        logical_cores: 8,
-        cpu_total_percent: 82.0,
-        qemu_cpu_percent: 18.0,
-        ram_total_mb: 16_384,
-        ram_used_mb: 14_000,
-        qemu_ram_mb: 2048,
-      },
-    });
-    setAppLanguage('en-US');
-    render(<App initialPage="overview" />);
-
-    await waitFor(() => {
-      expect(screen.getByText(/High Load/)).toBeInTheDocument();
-    });
-
-    // Start then stop edge capture; saved path banner must remain visible after refresh
-    fireEvent.click(screen.getByRole('button', { name: /Edge Packet Capture/i }));
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Stop & Save Capture/i })).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /Stop & Save Capture/i }));
-    await waitFor(() => {
-      expect(screen.getByRole('status')).toHaveTextContent(/Saved capture:.*\.pcapng/);
-    });
-  });
-
-  it('uses custom ConfirmDialog (not window.confirm) for Reset System Disk and closes on Escape', async () => {
-    setAppLanguage('en-US');
     const confirmSpy = vi.spyOn(window, 'confirm');
-    render(<App initialPage="overview" />);
+
+    render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Reset System Disk/i })).toBeInTheDocument();
+      expect(screen.getByText(/Running from non-system drive \(E:\)/)).toBeInTheDocument();
     });
+    expect(screen.getByText(/NTFS ACL inheritance/i)).toBeInTheDocument();
+    expect(screen.getByText(/enp0s3/)).toBeInTheDocument();
+    expect(screen.getByText(/2\.4 \/ 64 GB/)).toBeInTheDocument();
+    expect(screen.getByText(/QEMU: 4\.5%/)).toBeInTheDocument();
 
+    // Reset button works while Running and opens custom ConfirmDialog
     fireEvent.click(screen.getByRole('button', { name: /Reset System Disk/i }));
     const dialog = await screen.findByRole('alertdialog');
     expect(confirmSpy).not.toHaveBeenCalled();
-    expect(within(dialog).getByText(/Reset System Disk \(system\.qcow2\)/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Stops the VM if running/i)).toBeInTheDocument();
 
-    // Pressing Escape dismisses without resetting
     fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
     });
-    expect(screen.getByText(/Debian 13 Networking Lab Running/)).toBeInTheDocument();
-
-    // Re-open and confirm reset
-    fireEvent.click(screen.getByRole('button', { name: /Reset System Disk/i }));
-    const dialog2 = await screen.findByRole('alertdialog');
-    fireEvent.click(within(dialog2).getByRole('button', { name: /Reset System Disk/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Virtual Machine Stopped/i)).toBeInTheDocument();
-    });
   });
 
-  it('shows auto-discovered guest ports, enforces strict port validation and 0.0.0.0 LAN confirmation', async () => {
-    setAppLanguage('en-US');
+  it('renders PortsPage with toggle enable/disable, open URL, strict validation, and LAN confirm', async () => {
+    const toggleSpy = vi.spyOn(ipc, 'togglePortForward');
+    const openUrlSpy = vi.spyOn(ipc, 'openUrl').mockResolvedValue();
     const addSpy = vi.spyOn(ipc, 'addPortForward');
+
     render(<App initialPage="ports" />);
 
     await waitFor(() => {
-      expect(screen.getByText(/Auto-Discovered Guest Listening Ports/)).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Port Forwarding' })).toBeInTheDocument();
     });
-    expect(screen.getByText(/python3/)).toBeInTheDocument();
 
-    // Open add rule modal and try invalid port 70000
-    fireEvent.click(screen.getByRole('button', { name: /Add Mapping Rule/i }));
-    const hostInput = screen.getByLabelText(/Host Port/i);
-    fireEvent.change(hostInput, { target: { value: '70000' } });
-    fireEvent.click(screen.getByRole('button', { name: /Apply Live \(QMP\)/i }));
-
+    const toggleButtons = screen.getAllByRole('button', { name: /Disable/i });
+    fireEvent.click(toggleButtons[0]);
     await waitFor(() => {
-      expect(screen.getByText(/Ports must be integers between 1 and 65535/i)).toBeInTheDocument();
+      expect(toggleSpy).toHaveBeenCalledWith('pf-http-8080', false);
     });
-    expect(addSpy).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Add Rule/i })).not.toBeDisabled();
+    });
 
-    // Fix host port to valid value, select 0.0.0.0 -> triggers LAN ConfirmDialog
-    fireEvent.change(hostInput, { target: { value: '8088' } });
-    const bindSelect = screen.getByLabelText(/Bind Address/i);
-    fireEvent.change(bindSelect, { target: { value: '0.0.0.0' } });
-    fireEvent.click(screen.getByRole('button', { name: /Apply Live \(QMP\)/i }));
+    const openBtns = screen.getAllByRole('button', { name: /Open URL/i });
+    fireEvent.click(openBtns[0]);
+    await waitFor(() => {
+      expect(openUrlSpy).toHaveBeenCalled();
+    });
+
+    // Invalid port blocks submission
+    fireEvent.change(screen.getByLabelText(/Host Port/i), { target: { value: '70000' } });
+    fireEvent.click(screen.getByRole('button', { name: /Add Rule/i }));
+    expect(addSpy).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.getByText(/Port must be between 1 and 65535/i)).toBeInTheDocument();
+    });
+
+    // Valid LAN 0.0.0.0 opens confirmation dialog
+    fireEvent.change(screen.getByLabelText(/Host Port/i), { target: { value: '9090' } });
+    fireEvent.change(screen.getByLabelText(/Bind Address/i), { target: { value: '0.0.0.0' } });
+    fireEvent.click(screen.getByRole('button', { name: /Add Rule/i }));
 
     await waitFor(() => {
       expect(screen.getByRole('alertdialog')).toBeInTheDocument();
-      expect(screen.getByText(/LAN Exposure Security Confirmation/i)).toBeInTheDocument();
     });
   });
 
-  it('renders Base -> Desktop seamless upgrade view and upgrades preserving /home', async () => {
-    setAppLanguage('en-US');
+  it('renders DesktopPage upgrade view and shows copyable RDP/VNC credentials when enabled', async () => {
+    resetMockState({ config: { tier: 'base' }, runtime: { tier: 'base', state: 'Running' } });
     render(<App initialPage="desktop" />);
 
     await waitFor(() => {
-      expect(screen.getByText(/Currently Running Base CLI Tier/i)).toBeInTheDocument();
+      expect(screen.getByText(/Desktop toolkit is not installed on this instance/i)).toBeInTheDocument();
     });
 
-    fireEvent.click(
-      screen.getByRole('button', {
-        name: /Download & Upgrade to Desktop Layer/i,
-      })
-    );
+    fireEvent.click(screen.getByRole('button', { name: /Install Desktop Toolkit/i }));
 
     await waitFor(
       () => {
-        expect(
-          screen.getByRole('button', { name: /Open HD via Windows Remote Desktop/i })
-        ).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /Start Embedded Desktop/i })).toBeInTheDocument();
       },
       { timeout: 3000 }
     );
+
+    fireEvent.click(screen.getByRole('button', { name: /Show Credentials/i }));
+    await waitFor(() => {
+      expect(screen.getByText('mock-rdp-password')).toBeInTheDocument();
+      expect(screen.getByText('mock-vnc-password')).toBeInTheDocument();
+    });
   });
 
-  it('renders TerminalPage with collapsible Cheat Sheet Drawer (closed by default below 1024px)', async () => {
-    setAppLanguage('en-US');
-    const origWidth = window.innerWidth;
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+  it('renders ToolsPage with guest distro, USTC/TUNA/Aliyun mirror note, and installs selected toolkit', async () => {
+    const installSpy = vi.spyOn(ipc, 'installPackages');
+    render(<App initialPage="tools" />);
 
-    const { unmount } = render(<App initialPage="terminal" />);
     await waitFor(() => {
-      expect(screen.getByText(/Networking Cheat Sheet/i)).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Toolkits' })).toBeInTheDocument();
+      expect(screen.getByText(/USTC \/ TUNA \/ Aliyun/)).toBeInTheDocument();
     });
-    expect(screen.getByText(/nc -lvnp 9000/)).toBeInTheDocument();
-    expect(screen.getByText(/dig \+trace www\.debian\.org/)).toBeInTheDocument();
-    expect(screen.getByText(/ip netns add h1/)).toBeInTheDocument();
-    unmount();
 
-    // Narrow viewport (< 1024px): drawer defaults closed
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 768 });
+    const webCheckbox = await screen.findByLabelText(/Web & Vuln Lab/i);
+    fireEvent.click(webCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: /Install Selected Toolkits/i }));
+
+    await waitFor(() => {
+      expect(installSpy).toHaveBeenCalledWith(['web_lab']);
+      expect(screen.getByText(/Installed toolkits: web_lab/)).toBeInTheDocument();
+    });
+  });
+
+  it('renders TerminalPage with localized CheatSheetDrawer and offline state in FilesPage', async () => {
     render(<App initialPage="terminal" />);
+
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Cheat Sheet/i })).toBeInTheDocument();
     });
-    expect(screen.queryByLabelText(/Networking Cheat Sheet/i)).not.toBeInTheDocument();
-
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
-  });
-
-  it('shows clean offline empty state in FilesPage when VM is stopped', async () => {
-    resetMockState({ runtime: { state: 'Stopped' } });
-    setAppLanguage('en-US');
-    const listSpy = vi.spyOn(ipc, 'listFiles');
-    render(<App initialPage="files" />);
-
+    fireEvent.click(screen.getByRole('button', { name: /Cheat Sheet/i }));
     await waitFor(() => {
-      expect(screen.getByText(/Virtual Machine is Offline/i)).toBeInTheDocument();
+      expect(screen.getByText(/Command Cheat Sheet/i)).toBeInTheDocument();
+      expect(screen.getByText(/nc -lvnp 9000/)).toBeInTheDocument();
     });
-    expect(listSpy).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: /Upload File/i })).toBeDisabled();
+
+    resetMockState({ runtime: { state: 'Stopped' } });
+    render(<App initialPage="files" />);
+    await waitFor(() => {
+      expect(screen.getByText(/Start the VM to browse and transfer files/i)).toBeInTheDocument();
+    });
   });
 
-  it('renders SettingsPage with custom Factory Reset ConfirmDialog and preserves dirty drafts on external config change', async () => {
-    setAppLanguage('en-US');
-    const confirmSpy = vi.spyOn(window, 'confirm');
+  it('renders SettingsPage with v0.1.2 version, SSH host key import toggle, and Factory Reset dialog', async () => {
+    const sshSpy = vi.spyOn(ipc, 'updateSshSettings');
     render(<App initialPage="settings" />);
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Factory Reset/i })).toBeInTheDocument();
+      expect(screen.getByText(/v0\.1\.2/)).toBeInTheDocument();
     });
-
-    // Edit storage directory (dirty) while leaving vCPU untouched (clean)
-    const storageInput = screen.getByLabelText(/Data Root Directory/i) as HTMLInputElement;
-    fireEvent.change(storageInput, { target: { value: 'E:\\CustomLabDir' } });
-    expect(storageInput.value).toBe('E:\\CustomLabDir');
-
-    // Simulate external config update via APT mirror action triggering onRefresh()
-    resetMockState({ config: { vcpus: 6, storage_dir: 'D:\\ExternalDir' } });
-    fireEvent.click(screen.getByRole('button', { name: /Benchmark & Switch Fastest APT Mirror/i }));
 
     await waitFor(() => {
-      expect(screen.getByText('6 vCPU')).toBeInTheDocument();
+      expect(screen.getByText(/ssh-ed25519/)).toBeInTheDocument();
     });
-    // Dirty draft was NOT overwritten by external refresh
-    expect(storageInput.value).toBe('E:\\CustomLabDir');
+
+    const toggle = screen.getByRole('switch', { name: /Auto-import host public keys/i });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+
+    fireEvent.click(screen.getByRole('button', { name: /Save SSH Settings/i }));
+    await waitFor(() => {
+      expect(sshSpy).toHaveBeenCalledWith(false, []);
+    });
 
     fireEvent.click(screen.getByRole('button', { name: /Factory Reset/i }));
     const dialog = await screen.findByRole('alertdialog');
-    expect(confirmSpy).not.toHaveBeenCalled();
-    expect(within(dialog).getByText(/permanently erase all files/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Factory Reset\?/i)).toBeInTheDocument();
   });
 
-  it('pauses useVmSnapshot polling while document.hidden and refreshes on visibility resume', async () => {
-    vi.useFakeTimers();
-    try {
-      const snapSpy = vi.spyOn(ipc, 'getSnapshot');
-      const hiddenGetter = vi.spyOn(document, 'hidden', 'get');
-      hiddenGetter.mockReturnValue(false);
-
-      const { unmount } = renderHook(() => useVmSnapshot(1000));
-      await act(async () => {
-        await Promise.resolve();
-      });
-      expect(snapSpy).toHaveBeenCalledTimes(1);
-
-      // Hide tab: advancing timer should not poll
-      hiddenGetter.mockReturnValue(true);
-      await act(async () => {
-        vi.advanceTimersByTime(5000);
-        await Promise.resolve();
-      });
-      expect(snapSpy).toHaveBeenCalledTimes(1);
-
-      // Become visible again: immediate refresh fires
-      hiddenGetter.mockReturnValue(false);
-      await act(async () => {
-        document.dispatchEvent(new Event('visibilitychange'));
-        await Promise.resolve();
-      });
-      expect(snapSpy).toHaveBeenCalledTimes(2);
-      unmount();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('renders WizardPage doctor checks and completes multi-mirror probe & SHA-256 flow', async () => {
-    setAppLanguage('en-US');
+  it('renders WizardPage with C-drive pros/cons, 5 distros (no Arch), USTC/TUNA/Aliyun mirrors, and deploy flow', async () => {
     render(<App initialPage="wizard" />);
 
     await waitFor(() => {
       expect(screen.getByText(/Windows OS Version/i)).toBeInTheDocument();
+      expect(screen.getByText(/Pros of installing app binary on C:/i)).toBeInTheDocument();
+      expect(screen.getByText(/Risks of running from a non-C: drive/i)).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Probe Mirrors & Download/i }));
+    expect(screen.getByText('Debian 13 (Trixie)')).toBeInTheDocument();
+    expect(screen.getByText('Ubuntu 24.04 LTS')).toBeInTheDocument();
+    expect(screen.getByText('CentOS Stream 9')).toBeInTheDocument();
+    expect(screen.getByText('Fedora Cloud 42')).toBeInTheDocument();
+    expect(screen.getByText('Kali Linux')).toBeInTheDocument();
+    expect(screen.queryByText(/Arch/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/USTC \/ TUNA \/ Aliyun/)).toBeInTheDocument();
 
+    fireEvent.click(screen.getByText('Ubuntu 24.04 LTS'));
+    fireEvent.click(screen.getByRole('button', { name: /Probe Mirrors/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/22 ms/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Create Instance & Deploy/i }));
     await waitFor(
       () => {
-        expect(screen.getByText(/SHA-256 verified!/i)).toBeInTheDocument();
+        expect(screen.getByText(/Instance ready/i)).toBeInTheDocument();
       },
       { timeout: 3000 }
     );
+  });
+
+  it('pauses useVmSnapshot polling while document.hidden and refreshes on visibility resume', async () => {
+    vi.useFakeTimers();
+    const snapSpy = vi.spyOn(ipc, 'getSnapshot');
+    const hiddenGetter = vi.spyOn(document, 'hidden', 'get');
+    hiddenGetter.mockReturnValue(false);
+
+    renderHook(() => useVmSnapshot(2000));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(snapSpy).toHaveBeenCalledTimes(1);
+
+    hiddenGetter.mockReturnValue(true);
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(snapSpy).toHaveBeenCalledTimes(1);
+
+    hiddenGetter.mockReturnValue(false);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+    });
+    expect(snapSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('verifies every custom CSS class referenced in TSX exists in index.css (0 orphaned classes)', async () => {
+    const fsMod = (await import(/* @vite-ignore */ 'node:fs')) as unknown as {
+      readFileSync: (path: string, enc: string) => string;
+    };
+    const indexCssRaw = fsMod.readFileSync('src/index.css', 'utf-8');
+    const cssClasses = new Set<string>();
+    const cssNoComments = indexCssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const m of cssNoComments.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) {
+      cssClasses.add(m[1]);
+    }
+    const missing: string[] = [];
+    for (const [filePath, src] of Object.entries(tsxSources)) {
+      const staticAttrs = [...src.matchAll(/className="([^"]+)"/g)];
+      const exprAttrs = [...src.matchAll(/className=\{`([^`]+)`\}/g)];
+      const tokens: string[] = [];
+      for (const m of staticAttrs) {
+        tokens.push(...m[1].split(/\s+/));
+      }
+      for (const m of exprAttrs) {
+        const cleaned = m[1].replace(/\$\{[^}]+\}/g, ' ');
+        tokens.push(...cleaned.split(/\s+/));
+        for (const interp of m[1].matchAll(/\$\{([^}]+)\}/g)) {
+          // Only inspect strings after '?' in ternary expressions so comparison operands like === 'pass' aren't treated as class names
+          const branchPart = interp[1].includes('?') ? interp[1].split('?').slice(1).join('?') : interp[1];
+          for (const lit of branchPart.matchAll(/'([^']+)'/g)) {
+            tokens.push(...lit[1].split(/\s+/));
+          }
+        }
+      }
+      for (const tok of tokens) {
+        const name = tok.trim();
+        if (!name) continue;
+        if (!cssClasses.has(name)) {
+          missing.push(`${filePath}: .${name}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it('routes Tauri IPC calls via __TAURI_INTERNALS__.invoke when running inside Tauri', async () => {
+    const invokeMock = vi.fn().mockResolvedValueOnce({ passed: true, whpx_available: true, recommended_accel: 'whpx', checks: [], dism_command: '' });
+    const prev = window.__TAURI_INTERNALS__;
+    window.__TAURI_INTERNALS__ = { invoke: invokeMock };
+    try {
+      const doc = await ipc.runDoctor();
+      expect(doc.passed).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith('cmd_doctor', {}, undefined);
+
+      invokeMock.mockResolvedValueOnce({ id: 'pf-1' });
+      await ipc.addPortForward(
+        {
+          name: 'Test',
+          protocol: 'tcp',
+          bind_addr: '0.0.0.0',
+          host_port: 8088,
+          guest_port: 80,
+          auto_detected: false,
+          enabled: true,
+        },
+        true
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        'cmd_port_add',
+        { rule: expect.objectContaining({ bind_addr: '0.0.0.0', host_port: 8088, confirm_lan: true }) },
+        undefined
+      );
+    } finally {
+      window.__TAURI_INTERNALS__ = prev;
+    }
+  });
+
+  it('validates useSyncedDraft dirty isolation and useSafeTimeout unmount cancellation', () => {
+    vi.useFakeTimers();
+    const { result, rerender } = renderHook(
+      ({ server }: { server: string }) => useSyncedDraft(server),
+      { initialProps: { server: 'v1' } }
+    );
+    expect(result.current.draft).toBe('v1');
+    act(() => result.current.setDraft('edited'));
+    rerender({ server: 'v2' });
+    expect(result.current.draft).toBe('edited'); // dirty draft preserved across polling
+    act(() => result.current.markSaved());
+    rerender({ server: 'v3' });
+    expect(result.current.draft).toBe('v3');
+
+    const fired = vi.fn();
+    const { result: timerHook, unmount } = renderHook(() => useSafeTimeout());
+    act(() => timerHook.current.schedule(fired, 500));
+    unmount();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(fired).not.toHaveBeenCalled();
+  });
+
+  it('supports FilesPage upload, download, and resetMockState clearing uploaded files', async () => {
+    const uploadSpy = vi.spyOn(ipc, 'uploadFile');
+    const downloadSpy = vi.spyOn(ipc, 'downloadFile');
+    render(<App initialPage="files" />);
+
+    await waitFor(() => {
+      expect(screen.getByText('http_lab.py')).toBeInTheDocument();
+    });
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    const file = new File([new Uint8Array([1, 2, 3, 4])], 'exploit.py', { type: 'text/plain' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+    });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => {
+      expect(uploadSpy).toHaveBeenCalledWith('/home/ntsc', 'exploit.py', 'AQIDBA==');
+      expect(screen.getByText('exploit.py')).toBeInTheDocument();
+    });
+
+    const dlBtns = screen.getAllByRole('button', { name: /^Download$/i });
+    fireEvent.click(dlBtns[0]);
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledWith('/home/ntsc/exploit.py', undefined);
+    });
+
+    resetMockState();
+    const cleanList = await ipc.listFiles('/home/ntsc');
+    expect(cleanList.some((e) => e.name === 'exploit.py')).toBe(false);
   });
 });

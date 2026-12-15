@@ -33,3 +33,7 @@ if (typeof window !== 'undefined' && !window.matchMedia) {
     }),
   });
 }
+
+if (typeof window !== 'undefined') {
+  window.scrollTo = () => {};
+}

@@ -1,30 +1,156 @@
-use std::fs;
-use std::net::IpAddr;
+use std::fs::{self, OpenOptions};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use rand::RngCore;
 
-use crate::arch::{CoreError, CoreResult, PortForwardRule, VmConfig};
+use crate::arch::{
+    CoreError, CoreResult, DistroId, ImageTier, PortForwardRule, ToolkitId, VmConfig, VmInstance,
+};
 use crate::paths::AppPaths;
+
+/// Ensure `config.instances` and `active_instance_id` are populated cleanly for both new installs
+/// and legacy `v0.1.0`/`v0.1.1` configs.
+pub fn normalize_config_instances(cfg: &mut VmConfig, paths: &AppPaths) {
+    if cfg.instances.is_empty() {
+        let legacy_disks_exist = paths.vm_dir().join("system.qcow2").is_file()
+            || paths.vm_dir().join("home.qcow2").is_file();
+        let default_toolkits = if cfg.tier == ImageTier::Desktop {
+            vec![ToolkitId::NetCore, ToolkitId::PacketSec, ToolkitId::Desktop]
+        } else {
+            vec![ToolkitId::NetCore, ToolkitId::PacketSec]
+        };
+        if cfg.setup_completed || legacy_disks_exist {
+            cfg.instances.push(VmInstance {
+                id: "default".to_string(),
+                name: DistroId::Debian13.display_name().to_string(),
+                distro: DistroId::Debian13,
+                tier: cfg.tier,
+                toolkits: default_toolkits,
+                vcpus: cfg.vcpus,
+                memory_mb: cfg.memory_mb,
+                provisioned: true,
+                legacy_prebuilt: true,
+                created_at: String::new(),
+            });
+            cfg.active_instance_id = "default".to_string();
+        }
+    }
+    if !cfg.instances.is_empty()
+        && !cfg
+            .instances
+            .iter()
+            .any(|inst| inst.id == cfg.active_instance_id)
+    {
+        cfg.active_instance_id = cfg.instances[0].id.clone();
+    }
+    if let Some(active) = cfg.active_instance().cloned() {
+        cfg.tier = active.tier;
+        cfg.vcpus = active.vcpus;
+        cfg.memory_mb = active.memory_mb;
+    }
+}
+
+/// Execute a closure while holding an exclusive cross-process file lock on `<data_dir>/.config.lock`.
+///
+/// Prevents concurrent CLI and GUI writers from clobbering `config.json` or racing on atomic rename.
+pub fn with_config_lock<T>(paths: &AppPaths, f: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
+    fs::create_dir_all(paths.data_dir())?;
+    let lock_path = paths.data_dir().join(".config.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+
+    #[cfg(windows)]
+    let _guard = acquire_windows_exclusive_lock(&file)?;
+
+    f()
+}
+
+#[cfg(windows)]
+struct WindowsFileLockGuard<'a>(&'a std::fs::File);
+
+#[cfg(windows)]
+impl Drop for WindowsFileLockGuard<'_> {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+        unsafe {
+            let _ = UnlockFile(self.0.as_raw_handle() as _, 0, 0, u32::MAX, u32::MAX);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_windows_exclusive_lock(file: &std::fs::File) -> CoreResult<WindowsFileLockGuard<'_>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+    let handle = file.as_raw_handle() as _;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let ok = unsafe { LockFile(handle, 0, 0, u32::MAX, u32::MAX) };
+        if ok != 0 {
+            return Ok(WindowsFileLockGuard(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        return Err(err.into());
+    }
+}
+
+/// Atomically load, mutate, validate, and save `config.json` under the cross-process lock.
+pub fn mutate_config<F>(paths: &AppPaths, f: F) -> CoreResult<VmConfig>
+where
+    F: FnOnce(&mut VmConfig) -> CoreResult<()>,
+{
+    with_config_lock(paths, || {
+        let mut cfg = load_config_unlocked(paths)?;
+        f(&mut cfg)?;
+        normalize_config_instances(&mut cfg, paths);
+        validate_config(&cfg)?;
+        save_config_unlocked(paths, &cfg)?;
+        Ok(cfg)
+    })
+}
+
+fn load_config_unlocked(paths: &AppPaths) -> CoreResult<VmConfig> {
+    let path = paths.config_file();
+    if !path.exists() {
+        let mut cfg = VmConfig::default();
+        normalize_config_instances(&mut cfg, paths);
+        return Ok(cfg);
+    }
+    let raw = fs::read_to_string(&path)?;
+    let mut cfg: VmConfig = serde_json::from_str(&raw)
+        .map_err(|e| CoreError::ConfigError(format!("failed to parse {}: {e}", path.display())))?;
+    normalize_config_instances(&mut cfg, paths);
+    Ok(cfg)
+}
+
+fn save_config_unlocked(paths: &AppPaths, config: &VmConfig) -> CoreResult<()> {
+    paths.ensure_dirs()?;
+    let target = paths.config_file();
+    atomic_write_json(&target, config)
+}
 
 /// Load `config.json` if it exists, or return `VmConfig::default()`.
 pub fn load_config(paths: &AppPaths) -> CoreResult<VmConfig> {
-    let path = paths.config_file();
-    if !path.exists() {
-        return Ok(VmConfig::default());
-    }
-    let raw = fs::read_to_string(&path)?;
-    let cfg: VmConfig = serde_json::from_str(&raw)
-        .map_err(|e| CoreError::ConfigError(format!("failed to parse {}: {e}", path.display())))?;
-    Ok(cfg)
+    with_config_lock(paths, || load_config_unlocked(paths))
 }
 
 /// Atomically persist `VmConfig` to `config.json`.
 pub fn save_config(paths: &AppPaths, config: &VmConfig) -> CoreResult<()> {
-    paths.ensure_dirs()?;
-    let target = paths.config_file();
-    atomic_write_json(&target, config)
+    with_config_lock(paths, || save_config_unlocked(paths, config))
 }
 
 /// Validate a `VmConfig` before persisting or launching QEMU.
@@ -46,21 +172,38 @@ pub fn validate_config(config: &VmConfig) -> CoreResult<()> {
             "system_disk_gb must be >= 8 and home_disk_gb must be >= 4".to_string(),
         ));
     }
+    for inst in &config.instances {
+        if inst.vcpus == 0 || inst.vcpus > 64 || inst.memory_mb < 512 || inst.memory_mb > 131_072 {
+            return Err(CoreError::ConfigError(format!(
+                "instance `{}` has out-of-range vcpus/memory_mb",
+                inst.id
+            )));
+        }
+    }
+    for rule in &config.port_forwards {
+        validate_bind_addr(&rule.bind_addr)?;
+        if rule.host_port == 0 || rule.guest_port == 0 {
+            return Err(CoreError::ConfigError(format!(
+                "port forward `{}` must use ports in 1..=65535",
+                rule.id
+            )));
+        }
+    }
     Ok(())
 }
 
-/// Parse and validate a `PortForwardRule::bind_addr` strictly as an `IpAddr`
-/// to prevent QEMU `-netdev` / HMP option injection and empty-string `0.0.0.0` bypasses.
-pub fn validate_bind_addr(bind_addr: &str) -> CoreResult<IpAddr> {
+/// Parse and validate a `PortForwardRule::bind_addr` strictly as an `Ipv4Addr`
+/// to prevent QEMU `-netdev` / HMP option injection and SLIRP IPv6 framing errors.
+pub fn validate_bind_addr(bind_addr: &str) -> CoreResult<Ipv4Addr> {
     let trimmed = bind_addr.trim();
     if trimmed.is_empty() {
         return Err(CoreError::ConfigError(
-            "bind_addr must be a valid IP address (e.g. 127.0.0.1 or 0.0.0.0)".to_string(),
+            "bind_addr must be a valid IPv4 address (e.g. 127.0.0.1 or 0.0.0.0)".to_string(),
         ));
     }
-    IpAddr::from_str(trimmed).map_err(|_| {
+    Ipv4Addr::from_str(trimmed).map_err(|_| {
         CoreError::ConfigError(format!(
-            "invalid bind_addr `{trimmed}`: must be a valid IPv4/IPv6 address"
+            "invalid bind_addr `{trimmed}`: must be a valid IPv4 address"
         ))
     })
 }
@@ -132,11 +275,26 @@ pub fn atomic_write_json<T: serde::Serialize>(target: &Path, value: &T) -> CoreR
     let serialized = serde_json::to_string_pretty(value)?;
     fs::write(&tmp, serialized)?;
 
-    if let Err(err) = replace_file_atomic(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match replace_file_atomic(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let raw = err.raw_os_error();
+                if matches!(raw, Some(5 | 32)) && attempt < 7 {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(12 * (attempt as u64 + 1)));
+                    continue;
+                }
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other("atomic replace retry exhausted"))
+        .into())
 }
 
 #[cfg(windows)]

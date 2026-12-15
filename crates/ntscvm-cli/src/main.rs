@@ -4,13 +4,13 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ntscvm_core::arch::{
-    AgentTransport, CheckStatus, ExecRequest, ImageTier, PortForwardRule, Protocol, ResetMode,
-    VmLifecycle,
+    AgentTransport, CheckStatus, DistroId, ExecRequest, ImageTier, PackageInstallRequest,
+    PortForwardRule, Protocol, ResetMode, ToolkitId, VmLifecycle,
 };
 use ntscvm_core::downloader::{
-    ImageManifest, find_images_manifest_for_paths, find_local_tier_image, verify_file_sha256,
+    ImageManifest, find_images_manifest_for_paths, is_real_hash_for, verify_file_hash,
 };
-use ntscvm_core::manager::VmManager;
+use ntscvm_core::manager::{CreateInstanceRequest, VmManager};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,6 +35,16 @@ enum Commands {
     Image {
         #[command(subcommand)]
         action: ImageCommands,
+    },
+    /// Manage VM instances (create, list, switch, delete)
+    Instance {
+        #[command(subcommand)]
+        action: InstanceCommands,
+    },
+    /// Manage modular toolkits inside the running VM
+    Pkg {
+        #[command(subcommand)]
+        action: PkgCommands,
     },
     /// Manage VM lifecycle
     Vm {
@@ -148,8 +158,48 @@ enum PortCommands {
     },
     /// Remove a port forwarding rule by ID
     Rm { id: String },
+    /// Enable or disable a port forwarding rule live via QMP
+    Toggle {
+        id: String,
+        #[arg(long, default_missing_value = "true", num_args = 0..=1, default_value_t = false)]
+        enabled: bool,
+    },
     /// List configured and auto-detected guest ports
     Ls,
+}
+
+#[derive(Debug, Subcommand)]
+enum InstanceCommands {
+    /// List configured VM instances
+    Ls,
+    /// Create and NoCloud-provision a new distro instance (debian13, ubuntu2404, centos_stream9, fedora42, kali)
+    Create {
+        #[arg(long)]
+        distro: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "net_core,packet_sec")]
+        toolkits: String,
+        #[arg(long)]
+        vcpus: Option<u32>,
+        #[arg(long)]
+        memory_mb: Option<u32>,
+    },
+    /// Switch active VM instance
+    Use { id: String },
+    /// Delete a VM instance and its virtual disks
+    Rm { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum PkgCommands {
+    /// List modular toolkits and installation status inside the running VM
+    Ls,
+    /// Install modular toolkits inside the running VM (net_core, packet_sec, web_lab, dev_build, desktop)
+    Install {
+        #[arg(required = true)]
+        toolkits: Vec<String>,
+    },
 }
 
 fn parse_tier(s: &str) -> Result<ImageTier> {
@@ -166,6 +216,37 @@ fn parse_protocol(s: &str) -> Result<Protocol> {
         "udp" => Ok(Protocol::Udp),
         other => bail!("unsupported protocol `{other}`; expected `tcp` or `udp`"),
     }
+}
+
+fn parse_distro(s: &str) -> Result<DistroId> {
+    match s.to_ascii_lowercase().replace('-', "_").as_str() {
+        "debian13" | "debian" => Ok(DistroId::Debian13),
+        "ubuntu2404" | "ubuntu" => Ok(DistroId::Ubuntu2404),
+        "centos_stream9" | "centos" | "centos9" => Ok(DistroId::CentosStream9),
+        "fedora42" | "fedora" => Ok(DistroId::Fedora42),
+        "kali" | "kali_linux" => Ok(DistroId::Kali),
+        other => bail!(
+            "unsupported distro `{other}`; expected debian13, ubuntu2404, centos_stream9, fedora42, or kali"
+        ),
+    }
+}
+
+fn parse_toolkits(csv: &str) -> Result<Vec<ToolkitId>> {
+    let mut kits = Vec::new();
+    for raw in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let kit = match raw.to_ascii_lowercase().as_str() {
+            "net_core" => ToolkitId::NetCore,
+            "packet_sec" => ToolkitId::PacketSec,
+            "web_lab" => ToolkitId::WebLab,
+            "dev_build" => ToolkitId::DevBuild,
+            "desktop" => ToolkitId::Desktop,
+            other => bail!("unsupported toolkit `{other}`"),
+        };
+        if !kits.contains(&kit) {
+            kits.push(kit);
+        }
+    }
+    Ok(kits)
 }
 
 #[tokio::main]
@@ -246,19 +327,34 @@ async fn main() -> Result<()> {
                 let parsed = ImageManifest::load_from_file(&manifest_path)?;
                 let mut results = Vec::new();
                 for img in &parsed.images {
-                    let local = find_local_tier_image(&paths, img.variant);
-                    let status = match local {
-                        None => "missing".to_string(),
-                        Some(p) => {
-                            if img.sha256.len() == 64 {
-                                match verify_file_sha256(&p, &img.sha256) {
-                                    Ok(_) => format!("ok ({})", p.display()),
-                                    Err(e) => format!("corrupt: {e}"),
-                                }
-                            } else {
-                                format!("present (manifest hash pending): {}", p.display())
-                            }
+                    let local_path = paths.images_dir().join(&img.filename);
+                    let sidecar = paths
+                        .images_dir()
+                        .join(format!("{}.verified.sha256", img.filename));
+                    let alg = if img.algorithm.is_empty() {
+                        "SHA256"
+                    } else {
+                        img.algorithm.as_str()
+                    };
+                    let status = if !local_path.is_file() {
+                        "missing".to_string()
+                    } else if is_real_hash_for(&img.sha256, alg) {
+                        match verify_file_hash(&local_path, &img.sha256, alg) {
+                            Ok(_) => format!("ok ({})", local_path.display()),
+                            Err(e) => format!("corrupt: {e}"),
                         }
+                    } else if let Ok(cached_sha) = std::fs::read_to_string(&sidecar) {
+                        let trimmed = cached_sha.trim();
+                        if is_real_hash_for(trimmed, "SHA256") {
+                            match verify_file_hash(&local_path, trimmed, "SHA256") {
+                                Ok(_) => format!("ok sidecar ({})", local_path.display()),
+                                Err(e) => format!("corrupt: {e}"),
+                            }
+                        } else {
+                            format!("present (unverified sidecar): {}", local_path.display())
+                        }
+                    } else {
+                        format!("present (dynamic upstream hash): {}", local_path.display())
                     };
                     results.push(serde_json::json!({
                         "id": img.id,
@@ -272,6 +368,175 @@ async fn main() -> Result<()> {
                     for r in &results {
                         println!("{}: {}", r["id"], r["status"]);
                     }
+                }
+            }
+        },
+
+        Commands::Instance { action } => match action {
+            InstanceCommands::Ls => {
+                let cfg = manager.load_config()?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "active_instance_id": cfg.active_instance_id,
+                            "instances": cfg.instances,
+                        }))?
+                    );
+                } else if cfg.instances.is_empty() {
+                    println!("No VM instances configured.");
+                } else {
+                    for inst in &cfg.instances {
+                        let marker = if inst.id == cfg.active_instance_id {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        println!(
+                            "{marker} {} | {} | {} | {} vCPU / {} MiB",
+                            inst.id,
+                            inst.name,
+                            inst.distro.display_name(),
+                            inst.vcpus,
+                            inst.memory_mb
+                        );
+                    }
+                }
+            }
+            InstanceCommands::Create {
+                distro,
+                name,
+                toolkits,
+                vcpus,
+                memory_mb,
+            } => {
+                let distro = parse_distro(&distro)?;
+                let kits = parse_toolkits(&toolkits)?;
+                let has_desktop = kits.contains(&ToolkitId::Desktop);
+                let resolved_vcpus = vcpus.unwrap_or(if has_desktop { 4 } else { 2 });
+                let resolved_mem = memory_mb.unwrap_or(if has_desktop { 3072 } else { 1536 });
+                let inst = manager
+                    .create_and_provision_instance(
+                        CreateInstanceRequest {
+                            name: name.unwrap_or_else(|| distro.display_name().to_string()),
+                            distro,
+                            toolkits: kits,
+                            vcpus: resolved_vcpus,
+                            memory_mb: resolved_mem,
+                            manifest_path: None,
+                        },
+                        |p| {
+                            if !cli.json {
+                                let detail = p.stage_message.unwrap_or_else(|| {
+                                    if p.total_bytes > 0 {
+                                        format!("{} / {} bytes", p.downloaded_bytes, p.total_bytes)
+                                    } else {
+                                        String::new()
+                                    }
+                                });
+                                eprintln!("[{:?}] {} {}", p.phase, p.mirror_name, detail);
+                            }
+                        },
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&inst)?);
+                } else {
+                    println!(
+                        "Created instance `{}` ({})",
+                        inst.id,
+                        inst.distro.display_name()
+                    );
+                }
+            }
+            InstanceCommands::Use { id } => {
+                let cfg = manager.switch_instance(&id).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cfg)?);
+                } else {
+                    println!("Switched active instance to `{}`", cfg.active_instance_id);
+                }
+            }
+            InstanceCommands::Rm { id } => {
+                let cfg = manager.delete_instance(&id).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cfg)?);
+                } else {
+                    println!(
+                        "Deleted instance `{id}` (active: `{}`)",
+                        cfg.active_instance_id
+                    );
+                }
+            }
+        },
+
+        Commands::Pkg { action } => match action {
+            PkgCommands::Ls => {
+                let client = manager.agent_client()?;
+                let cat = client.package_catalog().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&cat)?);
+                } else {
+                    println!("Distro: {} ({})", cat.distro, cat.pkg_manager);
+                    for kit in &cat.toolkits {
+                        println!(
+                            "[{}] {} ({})",
+                            if kit.installed {
+                                "installed"
+                            } else {
+                                "missing"
+                            },
+                            kit.id,
+                            kit.name
+                        );
+                    }
+                }
+            }
+            PkgCommands::Install { toolkits } => {
+                let parsed_kits: Vec<ToolkitId> = toolkits
+                    .iter()
+                    .filter_map(|t| match t.as_str() {
+                        "net_core" => Some(ToolkitId::NetCore),
+                        "packet_sec" => Some(ToolkitId::PacketSec),
+                        "web_lab" => Some(ToolkitId::WebLab),
+                        "dev_build" => Some(ToolkitId::DevBuild),
+                        "desktop" => Some(ToolkitId::Desktop),
+                        _ => None,
+                    })
+                    .collect();
+                let client = manager.agent_client()?;
+                let resp = client
+                    .install_packages(&PackageInstallRequest { toolkits })
+                    .await?;
+                if resp.exit_code == 0 {
+                    let _ = manager.mutate_config(|cfg_mut| {
+                        if let Some(active) = cfg_mut.active_instance_mut() {
+                            for kit in &parsed_kits {
+                                if !active.toolkits.contains(kit) {
+                                    active.toolkits.push(*kit);
+                                }
+                            }
+                            if parsed_kits.contains(&ToolkitId::Desktop) {
+                                active.tier = ImageTier::Desktop;
+                                cfg_mut.tier = ImageTier::Desktop;
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    println!(
+                        "Installed: {:?} | Skipped: {:?}",
+                        resp.installed, resp.skipped
+                    );
+                    if resp.exit_code != 0 && !resp.log.trim().is_empty() {
+                        eprintln!("{}", resp.log);
+                    }
+                }
+                if resp.exit_code != 0 {
+                    bail!("package install exited with code {}", resp.exit_code);
                 }
             }
         },
@@ -292,8 +557,21 @@ async fn main() -> Result<()> {
                     );
                 }
                 if foreground {
-                    tokio::signal::ctrl_c().await?;
-                    let _ = manager.stop().await;
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            let _ = manager.stop().await;
+                        }
+                        _ = async {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                if let Ok(st) = manager.status().await
+                                    && !st.state.is_active()
+                                {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
                 }
             }
             VmCommands::Stop => {
@@ -310,8 +588,15 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&rt.sanitized())?);
                 } else {
                     println!(
-                        "State: {} | Tier: {} | Accel: {:?} | PID: {:?} | SSH: {:?} | Agent: {:?}",
-                        rt.state, rt.tier, rt.accel, rt.qemu_pid, rt.ssh_port, rt.agent_port
+                        "Instance: {} ({}) | State: {} | Tier: {} | Accel: {:?} | PID: {:?} | SSH: {:?} | Agent: {:?}",
+                        rt.instance_id,
+                        rt.distro,
+                        rt.state,
+                        rt.tier,
+                        rt.accel,
+                        rt.qemu_pid,
+                        rt.ssh_port,
+                        rt.agent_port
                     );
                 }
             }
@@ -357,7 +642,8 @@ async fn main() -> Result<()> {
                 confirm_lan,
             } => {
                 let proto = parse_protocol(&protocol)?;
-                let id = format!("pf-{}-{host}", proto.as_str());
+                let bind_tag = bind.replace('.', "_");
+                let id = format!("pf-{}-{bind_tag}-{host}", proto.as_str());
                 let rule = PortForwardRule {
                     id: id.clone(),
                     name: name.unwrap_or_else(|| format!("{proto}:{host}->{guest}")),
@@ -381,6 +667,14 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&rules)?);
                 } else {
                     println!("Removed port forward `{id}` ({} remaining)", rules.len());
+                }
+            }
+            PortCommands::Toggle { id, enabled } => {
+                let rules = manager.toggle_port_forward(&id, enabled).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rules)?);
+                } else {
+                    println!("Toggled port forward `{id}` -> enabled={enabled}");
                 }
             }
             PortCommands::Ls => {

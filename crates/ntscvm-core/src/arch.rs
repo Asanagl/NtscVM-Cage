@@ -168,6 +168,157 @@ impl fmt::Display for ImageTier {
     }
 }
 
+/// Supported Linux distribution presets for NtscVM-Cage v0.1.2+.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DistroId {
+    #[default]
+    #[serde(alias = "debian", alias = "Debian13")]
+    Debian13,
+    #[serde(alias = "ubuntu", alias = "Ubuntu2404")]
+    Ubuntu2404,
+    #[serde(alias = "centos", alias = "centos9", alias = "CentosStream9")]
+    CentosStream9,
+    #[serde(alias = "fedora", alias = "Fedora42")]
+    Fedora42,
+    #[serde(alias = "kali-linux", alias = "Kali")]
+    Kali,
+}
+
+impl DistroId {
+    pub const ALL: [DistroId; 5] = [
+        DistroId::Debian13,
+        DistroId::Ubuntu2404,
+        DistroId::CentosStream9,
+        DistroId::Fedora42,
+        DistroId::Kali,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DistroId::Debian13 => "debian13",
+            DistroId::Ubuntu2404 => "ubuntu2404",
+            DistroId::CentosStream9 => "centos_stream9",
+            DistroId::Fedora42 => "fedora42",
+            DistroId::Kali => "kali",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            DistroId::Debian13 => "Debian 13 (Trixie)",
+            DistroId::Ubuntu2404 => "Ubuntu 24.04 LTS",
+            DistroId::CentosStream9 => "CentOS Stream 9",
+            DistroId::Fedora42 => "Fedora Cloud 42",
+            DistroId::Kali => "Kali Linux",
+        }
+    }
+
+    pub fn pkg_manager(self) -> &'static str {
+        match self {
+            DistroId::Debian13 | DistroId::Ubuntu2404 | DistroId::Kali => "apt",
+            DistroId::CentosStream9 | DistroId::Fedora42 => "dnf",
+        }
+    }
+
+    pub fn default_image_id(self) -> &'static str {
+        match self {
+            DistroId::Debian13 => "debian13-cloud",
+            DistroId::Ubuntu2404 => "ubuntu2404-cloud",
+            DistroId::CentosStream9 => "centos-stream9-cloud",
+            DistroId::Fedora42 => "fedora42-cloud",
+            DistroId::Kali => "kali-cloud",
+        }
+    }
+
+    pub fn sudo_group(self) -> &'static str {
+        match self {
+            DistroId::Debian13 | DistroId::Ubuntu2404 | DistroId::Kali => "sudo",
+            DistroId::CentosStream9 | DistroId::Fedora42 => "wheel",
+        }
+    }
+
+    pub fn ssh_service(self) -> &'static str {
+        match self {
+            DistroId::Debian13 | DistroId::Ubuntu2404 | DistroId::Kali => "ssh",
+            DistroId::CentosStream9 | DistroId::Fedora42 => "sshd",
+        }
+    }
+
+    pub fn firefox_bin(self) -> &'static str {
+        match self {
+            DistroId::Debian13 | DistroId::Kali => "firefox-esr",
+            _ => "firefox",
+        }
+    }
+}
+
+impl fmt::Display for DistroId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Standardized modular software toolkits selectable during creation or post-boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolkitId {
+    NetCore,
+    PacketSec,
+    WebLab,
+    DevBuild,
+    Desktop,
+}
+
+impl ToolkitId {
+    pub const ALL: [ToolkitId; 5] = [
+        ToolkitId::NetCore,
+        ToolkitId::PacketSec,
+        ToolkitId::WebLab,
+        ToolkitId::DevBuild,
+        ToolkitId::Desktop,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolkitId::NetCore => "net_core",
+            ToolkitId::PacketSec => "packet_sec",
+            ToolkitId::WebLab => "web_lab",
+            ToolkitId::DevBuild => "dev_build",
+            ToolkitId::Desktop => "desktop",
+        }
+    }
+}
+
+impl fmt::Display for ToolkitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Persistent VM instance metadata for multi-instance management (single active VM at a time).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmInstance {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub distro: DistroId,
+    #[serde(default)]
+    pub tier: ImageTier,
+    #[serde(default)]
+    pub toolkits: Vec<ToolkitId>,
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u32,
+    #[serde(default = "default_memory_mb")]
+    pub memory_mb: u32,
+    #[serde(default)]
+    pub provisioned: bool,
+    #[serde(default)]
+    pub legacy_prebuilt: bool,
+    #[serde(default)]
+    pub created_at: String,
+}
+
 /// QEMU hypervisor acceleration backend (`plan.md` §3, §7.1, §7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -409,6 +560,10 @@ fn default_hostname() -> String {
     "ntscvm".to_string()
 }
 
+fn default_instance_id() -> String {
+    "default".to_string()
+}
+
 /// Persistent user configuration (`%USERPROFILE%\.ntscvm-cage\config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -438,6 +593,14 @@ pub struct VmConfig {
     pub language: String,
     #[serde(default, alias = "setupCompleted")]
     pub setup_completed: bool,
+    #[serde(default = "default_instance_id", alias = "activeInstanceId")]
+    pub active_instance_id: String,
+    #[serde(default)]
+    pub instances: Vec<VmInstance>,
+    #[serde(default = "default_true", alias = "importHostSshKeys")]
+    pub import_host_ssh_keys: bool,
+    #[serde(default, alias = "customSshPublicKeys")]
+    pub custom_ssh_public_keys: Vec<String>,
 }
 
 impl Default for VmConfig {
@@ -462,15 +625,39 @@ impl VmConfig {
             default_desktop_mode: DesktopMode::None,
             language: default_language(),
             setup_completed: false,
+            active_instance_id: default_instance_id(),
+            instances: Vec::new(),
+            import_host_ssh_keys: true,
+            custom_ssh_public_keys: Vec::new(),
+        }
+    }
+
+    pub fn active_instance(&self) -> Option<&VmInstance> {
+        self.instances
+            .iter()
+            .find(|inst| inst.id == self.active_instance_id)
+            .or_else(|| self.instances.first())
+    }
+
+    pub fn active_instance_mut(&mut self) -> Option<&mut VmInstance> {
+        let target_id = self.active_instance_id.clone();
+        if let Some(pos) = self.instances.iter().position(|inst| inst.id == target_id) {
+            self.instances.get_mut(pos)
+        } else {
+            self.instances.first_mut()
         }
     }
 }
 
-/// Live VM session metadata persisted to `<STORAGE_ROOT>\vm\runtime.json`.
+/// Live VM session metadata persisted to `<STORAGE_ROOT>\vm\<instance>\runtime.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct RuntimeState {
     #[serde(default)]
     pub state: VmState,
+    #[serde(default = "default_instance_id")]
+    pub instance_id: String,
+    #[serde(default)]
+    pub distro: DistroId,
     #[serde(default, alias = "image_tier")]
     pub tier: ImageTier,
     #[serde(default, alias = "active_accel")]
@@ -493,6 +680,8 @@ pub struct RuntimeState {
     pub started_at: Option<String>,
     #[serde(default, alias = "last_error")]
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioning_stage: Option<String>,
     #[serde(default)]
     pub active_forwards: Vec<PortForwardRule>,
 }
@@ -525,6 +714,12 @@ pub struct FwCfgPayload {
     pub host_proxy_port: Option<u16>,
     #[serde(default = "default_true")]
     pub auto_apt_mirror: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vnc_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_password: Option<String>,
+    #[serde(default)]
+    pub distro: DistroId,
 }
 
 // ---------------------------------------------------------------------------
@@ -560,6 +755,15 @@ pub struct DoctorCheck {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallDriveInfo {
+    pub exe_path: String,
+    pub exe_drive: String,
+    pub system_drive: String,
+    pub on_system_drive: bool,
+    pub storage_drive: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     #[serde(alias = "ready")]
     pub passed: bool,
@@ -573,6 +777,8 @@ pub struct DoctorReport {
     pub free_disk_bytes: u64,
     #[serde(default)]
     pub total_memory_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_drive: Option<InstallDriveInfo>,
     pub checks: Vec<DoctorCheck>,
 }
 
@@ -610,6 +816,10 @@ pub struct HealthSnapshot {
     #[serde(default)]
     pub capture_file: Option<String>,
     #[serde(default)]
+    pub primary_interface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro: Option<String>,
+    #[serde(default)]
     pub listening_ports: Vec<DetectedPort>,
 }
 
@@ -641,6 +851,12 @@ impl HealthSnapshot {
             desktop_running: wire.desktop.status == "running",
             capture_active: wire.capture.active,
             capture_file: wire.capture.file_path.clone(),
+            primary_interface: if wire.network.interface.is_empty() {
+                "eth0".to_string()
+            } else {
+                wire.network.interface.clone()
+            },
+            distro: wire.distro.clone(),
             listening_ports: wire.listening_ports.clone(),
         }
     }
@@ -665,6 +881,8 @@ pub struct AppSnapshot {
     pub health: Option<HealthSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_drive: Option<InstallDriveInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -681,7 +899,9 @@ pub enum DownloadPhase {
     Probing,
     Downloading,
     Verifying,
+    Extracting,
     Initializing,
+    Provisioning,
     Done,
     Error,
 }
@@ -689,11 +909,19 @@ pub enum DownloadPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadProgress {
     pub tier: ImageTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro: Option<DistroId>,
     pub mirror_name: String,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub speed_bps: u64,
     pub phase: DownloadPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_total: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,7 +1018,43 @@ pub struct AgentHealthzWire {
     #[serde(default)]
     pub capture: AgentCaptureState,
     #[serde(default)]
+    pub distro: Option<String>,
+    #[serde(default)]
     pub listening_ports: Vec<DetectedPort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolkitStatus {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub missing_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageCatalogResponse {
+    pub distro: String,
+    pub pkg_manager: String,
+    pub toolkits: Vec<ToolkitStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageInstallRequest {
+    pub toolkits: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageInstallResponse {
+    pub exit_code: i32,
+    #[serde(default)]
+    pub installed: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    #[serde(default)]
+    pub log: String,
 }
 
 /// JSON control message sent over `WS /v1/pty` text frames to resize terminal dimensions.
@@ -890,14 +1154,14 @@ pub struct FileUploadResponse {
 pub struct CaptureStartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default = "default_eth0")]
+    #[serde(default = "default_auto_interface")]
     pub interface: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bpf_filter: Option<String>,
 }
 
-fn default_eth0() -> String {
-    "eth0".to_string()
+fn default_auto_interface() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,7 +1227,7 @@ pub enum CoreError {
     #[error("image download error: {0}")]
     DownloadError(String),
 
-    #[error("SHA-256 verification failed for {artifact}: expected {expected}, got {actual}")]
+    #[error("checksum verification failed for {artifact}: expected {expected}, got {actual}")]
     HashMismatch {
         artifact: String,
         expected: String,
@@ -1022,6 +1286,11 @@ pub trait AgentTransport: Send + Sync {
     async fn download_file(&self, remote_path: &str) -> CoreResult<Vec<u8>>;
     async fn capture_start(&self, req: &CaptureStartRequest) -> CoreResult<CaptureStartResponse>;
     async fn capture_stop(&self) -> CoreResult<CaptureStopResponse>;
+    async fn package_catalog(&self) -> CoreResult<PackageCatalogResponse>;
+    async fn install_packages(
+        &self,
+        req: &PackageInstallRequest,
+    ) -> CoreResult<PackageInstallResponse>;
     fn pty_ws_url(&self, cols: u16, rows: u16) -> String;
 }
 

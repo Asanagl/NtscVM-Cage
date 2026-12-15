@@ -69,8 +69,8 @@ enum Commands {
         /// Publisher display name
         #[arg(long, default_value = "NtscVM")]
         publisher_display_name: String,
-        /// 4-part MSIX version (e.g. 0.1.1.0)
-        #[arg(long, default_value = "0.1.1.0")]
+        /// 4-part MSIX version (e.g. 0.1.2.0)
+        #[arg(long, default_value = "0.1.2.0")]
         version: String,
         /// Optional PFX certificate path for signtool.exe
         #[arg(long)]
@@ -87,8 +87,8 @@ enum Commands {
     },
     /// Stage and package a self-contained portable zip distribution
     PackagePortable {
-        /// Portable version tag (e.g. 0.1.1)
-        #[arg(long, default_value = "0.1.1")]
+        /// Portable version tag (e.g. 0.1.2)
+        #[arg(long, default_value = "0.1.2")]
         version: String,
     },
     /// Package verified runtime/qemu/ into target/bundle/qemu-windows-amd64-<ver>.zip and print SHA-256
@@ -181,6 +181,10 @@ struct ImagesManifest {
 #[serde(rename_all = "camelCase")]
 struct ImageEntry {
     id: String,
+    #[serde(default)]
+    distro: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
     variant: String,
     version: String,
     filename: String,
@@ -188,12 +192,20 @@ struct ImageEntry {
     backing_file: Option<String>,
     format: String,
     compression: String,
+    #[serde(default)]
+    archive_format: Option<String>,
     virtual_size_bytes: u64,
     size_bytes: u64,
     algorithm: String,
     sha256: String,
+    #[serde(default)]
+    checksum_url: Option<String>,
+    #[serde(default)]
+    checksum_filename: Option<String>,
     status: String,
     mirrors: Vec<serde_json::Value>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn main() -> Result<()> {
@@ -529,10 +541,13 @@ fn cmd_build_guest(
     let entry_idx = images
         .images
         .iter()
-        .position(|img| img.variant == variant.as_str())
+        .position(|img| {
+            img.kind.as_deref().unwrap_or("prebuilt") == "prebuilt"
+                && img.variant == variant.as_str()
+        })
         .with_context(|| {
             format!(
-                "variant '{}' not found in images-manifest.json",
+                "prebuilt variant '{}' not found in images-manifest.json",
                 variant.as_str()
             )
         })?;
@@ -1101,10 +1116,6 @@ fn xml_escape(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn ps_single_quote_escape(input: &str) -> String {
-    input.replace('\'', "''")
-}
-
 fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     let file = File::open(archive_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
@@ -1308,17 +1319,17 @@ fn cmd_package_msix(
             args.push("/sha1".into());
             args.push(sha1.to_string());
         } else if self_sign_dev {
-            let escaped_pub = ps_single_quote_escape(publisher);
             let cer_out = out_dir.join("ntscvm-dev.cer");
-            let escaped_cer = ps_single_quote_escape(&cer_out.to_string_lossy());
-            let ps_script = format!(
-                "$c = Get-ChildItem 'Cert:\\CurrentUser\\My' | Where-Object {{ $_.Subject -eq '{escaped_pub}' -and $_.FriendlyName -eq 'NtscVM-Cage Dev' }} | Select-Object -First 1; \
-                 if (-not $c) {{ $c = New-SelfSignedCertificate -Type Custom -Subject '{escaped_pub}' -KeyUsage DigitalSignature -FriendlyName 'NtscVM-Cage Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={{text}}1.3.6.1.5.5.7.3.3','2.5.29.19={{text}}') }}; \
-                 Export-Certificate -Cert $c -FilePath '{escaped_cer}' -Force | Out-Null; \
-                 $c.Thumbprint"
-            );
+            const PS_SCRIPT: &str = "\
+                $pub = $env:NTSCVM_CERT_PUB; $cer = $env:NTSCVM_CERT_OUT; \
+                $c = Get-ChildItem 'Cert:\\CurrentUser\\My' | Where-Object { $_.Subject -eq $pub -and $_.FriendlyName -eq 'NtscVM-Cage Dev' } | Select-Object -First 1; \
+                if (-not $c) { $c = New-SelfSignedCertificate -Type Custom -Subject $pub -KeyUsage DigitalSignature -FriendlyName 'NtscVM-Cage Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}') }; \
+                Export-Certificate -Cert $c -FilePath $cer -Force | Out-Null; \
+                $c.Thumbprint";
             let ps_out = Command::new("powershell")
-                .args(["-NoProfile", "-Command", &ps_script])
+                .env("NTSCVM_CERT_PUB", publisher)
+                .env("NTSCVM_CERT_OUT", &cer_out)
+                .args(["-NoProfile", "-Command", PS_SCRIPT])
                 .output()?;
             if !ps_out.status.success() {
                 bail!(

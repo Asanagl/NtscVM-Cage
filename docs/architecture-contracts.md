@@ -521,6 +521,31 @@ Both the Tauri per-user **NSIS installer** (`%LOCALAPPDATA%\Programs\NtscVM-Cage
 
 ### 7.2 Layered NoCloud `cloud-init` vs Runtime `fw_cfg` Systemd Isolation
 
+To keep `cloud-init` one-time provisioning deterministic across all 5 v0.1.2 Linux presets (`debian13`, `ubuntu2404`, `centos_stream9`, `fedora42`, `kali`) while avoiding boot-time race conditions with `fw_cfg` metadata injection:
+1. Initial image creation binds the ephemeral local HTTP seed server (`ntscvm_core::provisioner::spawn_nocloud_seed_server`) via `-smbios type=1,serial=ds=nocloud;s=http://10.0.2.2:<port>/`, running a one-shot provisioning script (`runcmd`) that installs `ntscvm-agent`, configures user `ntsc` (`sudo`), expands ext4/XFS/Btrfs root filesystems, configures SELinux (`restorecon -RF` on Fedora/CentOS), and installs selected toolkits.
+2. Subsequent runtime starts pass dynamic secrets (`agent_token`, `vnc_password`, `rdp_password`), SSH public keys (host `%USERPROFILE%\.ssh\id_*.pub` + custom keys), mirror/proxy settings, and forward metadata over QEMU `fw_cfg` (`opt/ntscvm/config.json`).
+
+---
+
+## 8. v0.1.2 Extensions (Multi-Distro, Multi-Instance, SSH Auto-Import & Modular Toolkits)
+
+### 8.1 Manifest Schema v2 (`images-manifest.json`)
+- Retains `schemaVersion: 2` backwards-compatible `kind: "prebuilt"` entries (`debian13-base`, `debian13-desktop`) alongside official `kind: "cloud"` entries (`debian13-cloud`, `ubuntu2404-cloud`, `centos-stream9-cloud`, `fedora42-cloud`, `kali-cloud`).
+- Dynamic upstream checksum resolution (`checksum_url` + `checksum_filename`) supports SHA-256 and SHA-512 GNU/BSD/wildcard formats, domestic mirrors (`USTC`, `TUNA`, `Aliyun`), and `.tar.xz` -> raw -> `qcow2` conversion for Kali.
+
+### 8.2 Multi-Instance Storage & `install_drive` Check
+- Instances live under `<storage_dir>/vm/<instance_id>/` (`system.qcow2`, `home.qcow2`, `runtime.json`, `secrets.json`, `ssh/`, `logs/`), preserving `<storage_dir>/vm/` for legacy `"default"` instances when legacy disk files already exist.
+- Only one VM runs at a time; `switch_instance` requires the active VM to be stopped.
+- `ntscvm_core::doctor::inspect_install_drive` checks whether the application executable runs on Windows `%SystemDrive%` (`C:`) and warns with NTFS ACL / WHPX / Defender consequences and storage migration guidance if run from another drive.
+
+### 8.3 Guest Package Catalog & Live Installation
+- `GET /v1/packages/catalog`: inspects cross-distro toolkits (`net_core`, `packet_sec`, `web_lab`, `dev_build`, `desktop`) via `dpkg-query` / `rpm -q` and returns `distro`, `pkg_manager` (`apt` / `dnf`), and per-toolkit missing packages.
+- `POST /v1/packages/install`: runs `apt-get` or `dnf` non-interactively against the requested toolkit list using configured `USTC / TUNA / Aliyun` mirrors and host proxy settings.
+
+### 8.4 Desktop & SSH Security Hardening
+- Windows private key files (`vm/<id>/ssh/id_ed25519`) receive strict NTFS owner-only ACLs (`icacls /inheritance:r /grant:r %USERNAME%:F`).
+- Desktop sessions use per-instance randomized `vnc_password` and `rdp_password` from `secrets.json` delivered via `fw_cfg` (no hardcoded `ntsc` passwords or unauthenticated VNC when passwords are present).
+
 Because `debian13-desktop-<ver>.qcow2` is built as an incremental qcow2 overlay on top of `debian13-base-<ver>.qcow2` (`cargo xtask build-guest --variant desktop`), `base` image finalization **MUST NOT** permanently disable `cloud-init` via `/etc/cloud/cloud-init.disabled` or `systemctl disable cloud-init*` (which would prevent the `desktop` build pass from executing its NoCloud `user-data`).
 
 Instead, build-time vs runtime boot isolation is governed deterministically by the presence of the QEMU `-fw_cfg` runtime object (`/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw`):

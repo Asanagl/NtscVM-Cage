@@ -11,13 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from .files import chown_ntsc
 from .metrics import detect_primary_interface
 
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 SAFE_IFACE_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,32}$")
 
 
-@dataclass(slots=True)
+@dataclass
 class CaptureSession:
     """Active packet capture process metadata."""
 
@@ -35,7 +36,7 @@ async def _default_spawn(cmd: list[str]) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
 
 
@@ -103,10 +104,13 @@ class CaptureManager:
             filter_tokens = _validate_bpf_filter(bpf_filter)
 
             self.captures_dir.mkdir(parents=True, exist_ok=True)
-            raw_name = name or f"capture-{int(time.time())}"
+            chown_ntsc(self.captures_dir)
+            raw_name = (name or f"capture-{int(time.time())}").strip()
+            for suffix in (".pcapng", ".pcap"):
+                if raw_name.lower().endswith(suffix):
+                    raw_name = raw_name[: -len(suffix)]
+                    break
             safe_name = SAFE_NAME_RE.sub("-", raw_name).strip("-") or f"capture-{int(time.time())}"
-            if safe_name.endswith(".pcapng"):
-                safe_name = safe_name[:-7]
             out_file = self.captures_dir / f"{safe_name}.pcapng"
 
             cmd = ["tcpdump", "-i", resolved_iface, "-U", "-Z", "ntsc", "-w", str(out_file)]
@@ -114,7 +118,19 @@ class CaptureManager:
                 cmd.append("--")
                 cmd.extend(filter_tokens)
 
-            proc = await self._spawn_fn(cmd)
+            try:
+                proc = await self._spawn_fn(cmd)
+            except FileNotFoundError as exc:
+                raise ValueError(f"tcpdump binary not found: {exc}") from exc
+            except OSError as exc:
+                raise ValueError(f"Failed to start tcpdump: {exc}") from exc
+
+            await asyncio.sleep(0.2)
+            if proc.returncode is not None:
+                err_txt = ""
+                if getattr(proc, "stderr", None) is not None:
+                    err_txt = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                raise ValueError(err_txt or f"tcpdump exited immediately with code {proc.returncode}")
             self._active = CaptureSession(
                 name=safe_name,
                 file_path=out_file,

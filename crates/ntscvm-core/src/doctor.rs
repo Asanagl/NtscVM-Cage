@@ -2,7 +2,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::arch::{
-    AccelMode, CheckStatus, DISM_ENABLE_WHPX_CMD, DoctorCheck, DoctorReport, MIN_WINDOWS_BUILD,
+    AccelMode, CheckStatus, DISM_ENABLE_WHPX_CMD, DoctorCheck, DoctorReport, InstallDriveInfo,
+    MIN_WINDOWS_BUILD,
 };
 use crate::paths::AppPaths;
 
@@ -33,6 +34,10 @@ pub fn run_doctor(paths: &AppPaths) -> DoctorReport {
     // 5. QEMU runtime & SAC / AV execution check
     checks.push(check_qemu_runtime(paths));
 
+    // 6. Runtime drive check (warn when app binary runs off non-C drive)
+    let install_drive = inspect_install_drive(paths);
+    checks.push(check_install_drive(&install_drive));
+
     let passed = !checks
         .iter()
         .any(|c| c.blocking && c.status == CheckStatus::Fail);
@@ -50,7 +55,85 @@ pub fn run_doctor(paths: &AppPaths) -> DoctorReport {
         os_build,
         free_disk_bytes,
         total_memory_mb,
+        install_drive: Some(install_drive),
         checks,
+    }
+}
+
+fn extract_drive_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        format!("{}:", (bytes[0] as char).to_ascii_uppercase())
+    } else {
+        String::new()
+    }
+}
+
+/// Inspect whether the current executable resides on the Windows system drive (normally `C:`).
+pub fn inspect_install_drive(paths: &AppPaths) -> InstallDriveInfo {
+    let exe_path =
+        std::env::current_exe().unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+    let system_drive = std::env::var("SystemDrive")
+        .ok()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+
+    #[cfg(windows)]
+    let (exe_drive, on_system_drive) = {
+        let drive = extract_drive_prefix(&exe_path);
+        let on_sys = if drive.is_empty() {
+            true
+        } else {
+            drive.eq_ignore_ascii_case(&system_drive)
+        };
+        (drive, on_sys)
+    };
+
+    #[cfg(not(windows))]
+    let (exe_drive, on_system_drive) = (extract_drive_prefix(&exe_path), true);
+
+    let storage_drive = extract_drive_prefix(paths.storage_root());
+    InstallDriveInfo {
+        exe_path: exe_path.to_string_lossy().into_owned(),
+        exe_drive,
+        system_drive,
+        on_system_drive,
+        storage_drive,
+    }
+}
+
+fn check_install_drive(info: &InstallDriveInfo) -> DoctorCheck {
+    if info.on_system_drive {
+        DoctorCheck {
+            id: "install_drive".into(),
+            name: "程序运行位置".into(),
+            status: CheckStatus::Pass,
+            message: if info.exe_drive.is_empty() {
+                "运行目录正常".into()
+            } else {
+                format!("程序位于系统盘 {} ({})", info.exe_drive, info.exe_path)
+            },
+            remediation: None,
+            blocking: false,
+        }
+    } else {
+        DoctorCheck {
+            id: "install_drive".into(),
+            name: "程序运行位置".into(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "当前运行在非系统盘 {}（建议安装到 {}）",
+                info.exe_drive, info.system_drive
+            ),
+            remediation: Some(format!(
+                "建议将程序本体迁移或重新安装至 {}；大容量虚拟机镜像可在设置中迁移至其他盘",
+                info.system_drive
+            )),
+            blocking: false,
+        }
     }
 }
 
@@ -591,6 +674,13 @@ mod tests {
         assert!(ids.contains(&"webview2"));
         assert!(ids.contains(&"whpx"));
         assert!(ids.contains(&"qemu_runtime"));
+        assert!(ids.contains(&"install_drive"));
         assert_eq!(report.dism_command, DISM_ENABLE_WHPX_CMD);
+        assert!(report.install_drive.is_some());
+        assert_eq!(extract_drive_prefix(Path::new(r"D:\Apps\NtscVM.exe")), "D:");
+        assert_eq!(
+            extract_drive_prefix(Path::new(r"\\?\c:\Program Files\NtscVM.exe")),
+            "C:"
+        );
     }
 }

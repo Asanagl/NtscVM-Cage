@@ -17,7 +17,7 @@ def main() -> None:
     )
     cfg = load_fw_cfg()
     app = create_app(cfg, run_bootstrap=True)
-    web.run_app(app, host=cfg.listen_host, port=cfg.listen_port)
+    web.run_app(app, host=cfg.listen_host, port=cfg.listen_port, access_log=None)
 
 
 if __name__ == "__main__":

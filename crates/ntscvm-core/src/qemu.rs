@@ -132,19 +132,102 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
     args
 }
 
+/// Parameters for booting QEMU in first-boot NoCloud provisioning mode.
+pub struct NoCloudBootConfig<'a> {
+    pub accel: AccelMode,
+    pub vcpus: u32,
+    pub memory_mb: u32,
+    pub system_disk: &'a Path,
+    pub home_disk: &'a Path,
+    pub serial_log: &'a Path,
+    pub pid_file: &'a Path,
+    pub seed_port: u16,
+    pub seed_token: &'a str,
+}
+
+/// Build QEMU arguments for first-boot NoCloud cloud-init provisioning (no `-fw_cfg`).
+pub fn build_nocloud_qemu_args(cfg: &NoCloudBootConfig<'_>) -> Vec<String> {
+    let mut args = vec![
+        "-name".to_string(),
+        "ntscvm-provision".to_string(),
+        "-machine".to_string(),
+        "q35".to_string(),
+    ];
+
+    match cfg.accel {
+        AccelMode::Whpx | AccelMode::Auto => {
+            args.push("-accel".to_string());
+            args.push("whpx,kernel-irqchip=off".to_string());
+            args.push("-accel".to_string());
+            args.push("tcg".to_string());
+        }
+        AccelMode::Tcg => {
+            args.push("-accel".to_string());
+            args.push("tcg".to_string());
+        }
+    }
+
+    let token_seg = cfg.seed_token.trim_matches('/');
+    let seed_url = if token_seg.is_empty() {
+        format!("http://{SLIRP_HOST_GATEWAY_IP}:{}/", cfg.seed_port)
+    } else {
+        format!(
+            "http://{SLIRP_HOST_GATEWAY_IP}:{}/{token_seg}/",
+            cfg.seed_port
+        )
+    };
+
+    args.extend([
+        "-cpu".to_string(),
+        "max".to_string(),
+        "-smp".to_string(),
+        cfg.vcpus.to_string(),
+        "-m".to_string(),
+        cfg.memory_mb.to_string(),
+        "-vga".to_string(),
+        "none".to_string(),
+        "-display".to_string(),
+        "none".to_string(),
+        "-drive".to_string(),
+        format!(
+            "if=virtio,file={},format=qcow2,discard=unmap",
+            escape_qemu_opt_value(cfg.system_disk)
+        ),
+        "-drive".to_string(),
+        format!(
+            "if=virtio,file={},format=qcow2,discard=unmap",
+            escape_qemu_opt_value(cfg.home_disk)
+        ),
+        "-netdev".to_string(),
+        format!(
+            "user,id=net0,net={SLIRP_SUBNET_CIDR},host={SLIRP_HOST_GATEWAY_IP},dns={SLIRP_DNS_IP},dhcpstart={SLIRP_GUEST_IP}"
+        ),
+        "-device".to_string(),
+        format!("virtio-net-pci,netdev=net0,mac={}", QemuLaunchSpec::DEFAULT_MAC),
+        "-smbios".to_string(),
+        format!("type=1,serial=ds=nocloud-net;s={seed_url}"),
+        "-no-reboot".to_string(),
+        "-serial".to_string(),
+        format!("file:{}", cfg.serial_log.display()),
+        "-pidfile".to_string(),
+        cfg.pid_file.display().to_string(),
+    ]);
+
+    args
+}
+
 /// Write `vm/fw_cfg.json` for read-only guest injection (`plan.md` §7.1).
 pub fn write_fw_cfg(paths: &AppPaths, payload: &FwCfgPayload) -> CoreResult<PathBuf> {
     paths.ensure_dirs()?;
     let target = paths.fw_cfg_file();
     atomic_write_json(&target, payload)?;
+    crate::secrets::restrict_file_to_current_user(&target);
     Ok(target)
 }
 
 /// Create `vm/system.qcow2` as a sparse qcow2 overlay backed by `backing_image` (default 32G).
 ///
-/// When `backing_image` lives in the sibling `../images/` directory of `system_disk` (standard
-/// `AppPaths` layout), writes a relative `../images/<filename>` backing reference so migrating
-/// `storage_root` across drives never breaks the qcow2 backing chain.
+/// Uses a temporary sibling file so an existing disk is not destroyed if `qemu-img` fails.
 pub fn create_system_overlay(
     qemu_img: &Path,
     backing_image: &Path,
@@ -164,38 +247,67 @@ pub fn create_system_overlay(
         ))
     })?;
     fs::create_dir_all(system_parent)?;
-    if system_disk.exists() {
-        fs::remove_file(system_disk)?;
-    }
 
-    // Prefer relative `../images/<filename>` backing reference when backing_image is in sibling images/.
     let backing_arg = relative_sibling_images_backing(backing_image, system_parent)
         .unwrap_or_else(|| backing_image.to_path_buf());
+    let file_name = system_disk
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("system.qcow2");
+    let tmp_disk = system_parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp_disk);
 
     let mut cmd = Command::new(qemu_img);
     configure_no_window(&mut cmd);
     cmd.current_dir(system_parent)
         .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
         .arg(&backing_arg)
-        .arg(system_disk)
+        .arg(&tmp_disk)
         .arg(format!("{size_gb}G"));
     let output = cmd.output()?;
 
     if !output.status.success() {
+        let _ = fs::remove_file(&tmp_disk);
         return Err(CoreError::DiskImageError(format!(
             "qemu-img create system.qcow2 failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
+    if let Err(err) = replace_qcow2_atomic(&tmp_disk, system_disk) {
+        let _ = fs::remove_file(&tmp_disk);
+        return Err(err.into());
+    }
     Ok(())
 }
 
-/// Unsafe-rebase `system.qcow2` to a relative `../images/<backing_filename>` backing reference
-/// (used during storage directory migration to repair any pre-existing absolute backing paths).
+/// Query `qemu-img info --output=json` for a qcow2 overlay's existing `backing-filename`.
+pub fn inspect_qcow2_backing_filename(qemu_img: &Path, disk: &Path) -> Option<String> {
+    if !disk.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(qemu_img);
+    configure_no_window(&mut cmd);
+    let out = cmd
+        .args(["info", "--output=json"])
+        .arg(disk)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.get("backing-filename")
+        .and_then(|b| b.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Unsafe-rebase `system.qcow2` to a relative `../images/<backing_filename>` or
+/// `../../images/<backing_filename>` backing reference using an explicit `is_nested` depth flag.
 pub fn rebase_system_overlay_relative(
     qemu_img: &Path,
     system_disk: &Path,
     backing_filename: &str,
+    is_nested: bool,
 ) -> CoreResult<()> {
     if !system_disk.is_file() {
         return Ok(());
@@ -206,7 +318,11 @@ pub fn rebase_system_overlay_relative(
             system_disk.display()
         ))
     })?;
-    let rel_backing = format!("../images/{backing_filename}");
+    let rel_backing = if is_nested {
+        format!("../../images/{backing_filename}")
+    } else {
+        format!("../images/{backing_filename}")
+    };
     let mut cmd = Command::new(qemu_img);
     configure_no_window(&mut cmd);
     cmd.current_dir(system_parent)
@@ -222,14 +338,103 @@ pub fn rebase_system_overlay_relative(
     Ok(())
 }
 
+/// Same-directory sibling relative rebase (for `system.qcow2` backed by `provisioned-base.qcow2`).
+pub fn create_local_qcow2_overlay(
+    qemu_img: &Path,
+    backing_filename: &str,
+    target_disk: &Path,
+    size_gb: u32,
+) -> CoreResult<()> {
+    let parent = target_disk.parent().ok_or_else(|| {
+        CoreError::DiskImageError(format!("invalid disk path: {}", target_disk.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+    let tmp_disk = parent.join(format!(
+        ".{}.{}.tmp",
+        target_disk
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("overlay"),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_disk);
+    let mut cmd = Command::new(qemu_img);
+    configure_no_window(&mut cmd);
+    cmd.current_dir(parent)
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            backing_filename,
+        ])
+        .arg(&tmp_disk)
+        .arg(format!("{size_gb}G"));
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp_disk);
+        return Err(CoreError::DiskImageError(format!(
+            "qemu-img create overlay failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    if let Err(err) = replace_qcow2_atomic(&tmp_disk, target_disk) {
+        let _ = fs::remove_file(&tmp_disk);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_qcow2_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    let s: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let d: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_qcow2_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
 fn relative_sibling_images_backing(backing_image: &Path, system_parent: &Path) -> Option<PathBuf> {
-    let storage_root = system_parent.parent()?;
-    let expected_images_dir = fs::canonicalize(storage_root.join("images")).ok()?;
     let backing_parent = fs::canonicalize(backing_image.parent()?).ok()?;
-    if backing_parent == expected_images_dir {
-        let fname = backing_image.file_name()?.to_str()?;
+    let fname = backing_image.file_name()?.to_str()?;
+
+    // Level 1: <storage_root>/vm/system.qcow2 -> ../images/<fname>
+    if let Some(storage_root) = system_parent.parent()
+        && let Ok(expected_images_dir) = fs::canonicalize(storage_root.join("images"))
+        && backing_parent == expected_images_dir
+    {
         return Some(PathBuf::from(format!("../images/{fname}")));
     }
+
+    // Level 2: <storage_root>/vm/<instance_id>/system.qcow2 -> ../../images/<fname>
+    if let Some(vm_dir) = system_parent.parent()
+        && let Some(storage_root) = vm_dir.parent()
+        && let Ok(expected_images_dir) = fs::canonicalize(storage_root.join("images"))
+        && backing_parent == expected_images_dir
+    {
+        return Some(PathBuf::from(format!("../../images/{fname}")));
+    }
+
     None
 }
 
@@ -243,25 +448,30 @@ pub fn create_home_disk(
     if home_disk.is_file() && !force_recreate {
         return Ok(());
     }
-    if let Some(parent) = home_disk.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if home_disk.exists() {
-        fs::remove_file(home_disk)?;
-    }
+    let parent = home_disk.parent().ok_or_else(|| {
+        CoreError::DiskImageError(format!("invalid home disk path: {}", home_disk.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+    let tmp_disk = parent.join(format!(".home.qcow2.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp_disk);
 
     let mut cmd = Command::new(qemu_img);
     configure_no_window(&mut cmd);
     cmd.args(["create", "-f", "qcow2"])
-        .arg(home_disk)
+        .arg(&tmp_disk)
         .arg(format!("{size_gb}G"));
     let output = cmd.output()?;
 
     if !output.status.success() {
+        let _ = fs::remove_file(&tmp_disk);
         return Err(CoreError::DiskImageError(format!(
             "qemu-img create home.qcow2 failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
+    }
+    if let Err(err) = replace_qcow2_atomic(&tmp_disk, home_disk) {
+        let _ = fs::remove_file(&tmp_disk);
+        return Err(err.into());
     }
     Ok(())
 }
@@ -458,6 +668,9 @@ mod tests {
             desktop_mode: DesktopMode::None,
             host_proxy_port: Some(7890),
             auto_apt_mirror: true,
+            vnc_password: None,
+            rdp_password: None,
+            distro: crate::arch::DistroId::Debian13,
         };
         let written = write_fw_cfg(&paths, &payload).unwrap();
         let parsed: FwCfgPayload =

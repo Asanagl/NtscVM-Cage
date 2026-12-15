@@ -1,165 +1,187 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  MobileBottomNav,
-  MobileTopbar,
-  Sidebar,
-  type NavPage,
-} from './components/Sidebar';
-import { useTheme } from './hooks/useTheme';
-import { useVmSnapshot } from './hooks/useVmSnapshot';
 import { setAppLanguage } from './i18n';
-import { isTauriRuntime } from './lib/ipc';
-import { DesktopPage } from './pages/DesktopPage';
-import { FilesPage } from './pages/FilesPage';
+import { useTheme } from './hooks/useTheme';
+import { useTelemetryHistory } from './hooks/useTelemetryHistory';
+import { useVmSnapshot } from './hooks/useVmSnapshot';
+import { ipc } from './lib/ipc';
+import type { PageId } from './components/Sidebar';
+import { MobileBottomNav, MobileTopbar, Sidebar } from './components/Sidebar';
 import { OverviewPage } from './pages/OverviewPage';
-import { PortsPage } from './pages/PortsPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { TerminalPage } from './pages/TerminalPage';
 import { WizardPage } from './pages/WizardPage';
+import { TerminalPage } from './pages/TerminalPage';
+import { DesktopPage } from './pages/DesktopPage';
+import { ToolsPage } from './pages/ToolsPage';
+import { PortsPage } from './pages/PortsPage';
+import { FilesPage } from './pages/FilesPage';
+import { SettingsPage } from './pages/SettingsPage';
 
-export type { NavPage };
-
-export const App: React.FC<{ initialPage?: NavPage }> = ({ initialPage }) => {
+export function App({ initialPage }: { initialPage?: PageId } = {}) {
   const { t, i18n } = useTranslation();
-  const [page, setPage] = useState<NavPage>(initialPage ?? 'overview');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const autoRoutedRef = useRef(false);
-
   const { theme, toggleTheme } = useTheme();
-  const { snapshot, error: loadError, refresh } = useVmSnapshot(3000);
+  const { snapshot, error, refresh } = useVmSnapshot(2000);
+  const [page, setPage] = useState<PageId>(initialPage ?? 'overview');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const didAutoRouteRef = useRef(Boolean(initialPage));
 
-  // Sync <html lang> when user toggles zh-CN / en-US.
   useEffect(() => {
-    document.documentElement.lang = i18n.language === 'en-US' ? 'en' : 'zh-CN';
-  }, [i18n.language]);
-
-  // First launch with an uninitialized VM automatically lands on Setup Wizard once.
-  useEffect(() => {
-    if (
-      !initialPage &&
-      !autoRoutedRef.current &&
-      snapshot?.runtime.state === 'Uninitialized'
-    ) {
-      autoRoutedRef.current = true;
-      setPage('wizard');
+    if (!didAutoRouteRef.current && snapshot) {
+      didAutoRouteRef.current = true;
+      if (snapshot.runtime.state === 'Uninitialized') {
+        setPage('wizard');
+      }
     }
-  }, [initialPage, snapshot?.runtime.state]);
+  }, [snapshot]);
 
-  const handleToggleCollapse = useCallback(() => {
-    setSidebarCollapsed((v) => !v);
-  }, []);
+  useEffect(() => {
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0 });
+    }
+  }, [page]);
 
-  const handleOpenMobile = useCallback(() => {
-    setMobileMenuOpen(true);
-  }, []);
+  const running = snapshot?.runtime.state === 'Running';
+  const telemetrySamples = useTelemetryHistory(snapshot?.health ?? null, Boolean(running));
 
-  const handleCloseMobile = useCallback(() => {
-    setMobileMenuOpen(false);
-  }, []);
+  const lang: 'zh-CN' | 'en-US' = i18n.language === 'en-US' ? 'en-US' : 'zh-CN';
 
   const handleToggleLang = useCallback(() => {
-    setAppLanguage(i18n.language === 'zh-CN' ? 'en-US' : 'zh-CN');
-  }, [i18n.language]);
+    setAppLanguage(lang === 'zh-CN' ? 'en-US' : 'zh-CN');
+  }, [lang]);
 
-  const handleNavigatePorts = useCallback(() => setPage('ports'), []);
-  const handleNavigateOverview = useCallback(() => setPage('overview'), []);
+  const handleSwitchInstance = useCallback(
+    async (id: string) => {
+      setSwitchError(null);
+      try {
+        await ipc.switchInstance(id);
+      } catch (e) {
+        setSwitchError(e instanceof Error ? e.message : String(e));
+      } finally {
+        await refresh();
+      }
+    },
+    [refresh]
+  );
 
-  const handleWizardComplete = useCallback(async () => {
-    await refresh();
-    setPage('overview');
-  }, [refresh]);
-
-  const vmState = snapshot?.runtime.state ?? 'Stopped';
-  const accel = snapshot?.runtime.accel ?? 'whpx';
-  const isWide = page === 'terminal' || page === 'desktop';
-  const isNarrow = page === 'settings' || page === 'wizard';
-  const mainClass = `main-container${isWide ? ' wide' : ''}${isNarrow ? ' narrow' : ''}`;
+  const vmState = snapshot?.runtime.state ?? 'Uninitialized';
+  const widePage = page === 'terminal' || page === 'desktop';
+  const activeBannerError = switchError || error;
 
   return (
     <div className="app-shell">
       <Sidebar
-        activePage={page}
-        onNavigate={setPage}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={handleToggleCollapse}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={handleCloseMobile}
+        page={page}
+        onSelect={setPage}
         vmState={vmState}
-        accel={accel}
+        snapshot={snapshot}
+        onSwitchInstance={handleSwitchInstance}
+        onNewInstance={() => setPage('wizard')}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        mobileOpen={mobileOpen}
+        onCloseMobile={() => setMobileOpen(false)}
         theme={theme}
         onToggleTheme={toggleTheme}
+        lang={lang}
         onToggleLang={handleToggleLang}
       />
 
       <div className="content-column">
-        <MobileTopbar vmState={vmState} onOpenMenu={handleOpenMobile} />
+        <MobileTopbar
+          page={page}
+          vmState={vmState}
+          onOpenMenu={() => setMobileOpen(true)}
+          onSelect={setPage}
+        />
 
-        {!isTauriRuntime() && <div className="mock-strip">{t('app.mockMode')}</div>}
+        <main className={`main-container${widePage ? ' wide' : ''}`}>
+          {activeBannerError && (
+            <div className="notice-banner error" role="alert" style={{ marginBottom: 16 }}>
+              {activeBannerError}
+            </div>
+          )}
 
-        <main className={mainClass}>
-          {loadError && !snapshot && (
-            <div className="notice-banner error" role="alert" style={{ maxWidth: 520, margin: '0 auto' }}>
-              <div>
-                <div style={{ fontWeight: 600 }}>{t('app.loadFailed')}</div>
-                <div className="mono" style={{ fontSize: 12, marginTop: 4 }}>
-                  {loadError}
-                </div>
+          {!snapshot ? (
+            <div className="card" style={{ padding: 24 }}>
+              <div className="text-muted" style={{ fontSize: 13 }}>
+                {t('wizard.phaseInitializing')}
               </div>
-              <button type="button" className="btn btn-sm" onClick={() => void refresh()}>
-                {t('app.retry')}
-              </button>
             </div>
-          )}
+          ) : (
+            <>
+              {page === 'overview' && snapshot && (
+                <OverviewPage
+                  snapshot={snapshot}
+                  telemetrySamples={telemetrySamples}
+                  onRefresh={refresh}
+                  onNavigate={setPage}
+                />
+              )}
 
-          {page === 'wizard' && <WizardPage onComplete={() => void handleWizardComplete()} />}
+              {page === 'wizard' && (
+                <WizardPage
+                  snapshot={snapshot}
+                  onRefresh={refresh}
+                  onComplete={() => setPage('overview')}
+                />
+              )}
 
-          {page === 'overview' && snapshot && (
-            <OverviewPage
-              snapshot={snapshot}
-              onRefresh={refresh}
-              onNavigatePorts={handleNavigatePorts}
-            />
-          )}
+              {/* Persistent Terminal & Desktop keep WebSocket/noVNC sessions alive across tabs */}
+              {snapshot && (
+                <div style={{ display: page === 'terminal' ? 'block' : 'none' }}>
+                  <TerminalPage
+                    snapshot={snapshot}
+                    visible={page === 'terminal'}
+                    onNavigate={setPage}
+                  />
+                </div>
+              )}
 
-          {snapshot && (
-            <div style={{ display: page === 'terminal' ? 'block' : 'none' }}>
-              <TerminalPage snapshot={snapshot} />
-            </div>
-          )}
+              {snapshot && (
+                <div style={{ display: page === 'desktop' ? 'block' : 'none' }}>
+                  <DesktopPage
+                    snapshot={snapshot}
+                    onRefresh={refresh}
+                    onNavigate={setPage}
+                  />
+                </div>
+              )}
 
-          {snapshot && (
-            <div style={{ display: page === 'desktop' ? 'block' : 'none' }}>
-              <DesktopPage snapshot={snapshot} onRefresh={refresh} />
-            </div>
-          )}
+              {page === 'tools' && snapshot && (
+                <ToolsPage
+                  snapshot={snapshot}
+                  onRefresh={refresh}
+                  onNavigate={setPage}
+                />
+              )}
 
-          {page === 'ports' && snapshot && (
-            <PortsPage snapshot={snapshot} onRefresh={refresh} />
-          )}
+              {page === 'ports' && snapshot && (
+                <PortsPage
+                  snapshot={snapshot}
+                  onRefresh={refresh}
+                />
+              )}
 
-          {page === 'files' && (
-            <FilesPage
-              running={vmState === 'Running'}
-              onNavigateOverview={handleNavigateOverview}
-            />
-          )}
+              {page === 'files' && snapshot && (
+                <FilesPage snapshot={snapshot} />
+              )}
 
-          {page === 'settings' && snapshot && (
-            <SettingsPage
-              snapshot={snapshot}
-              onRefresh={refresh}
-              theme={theme}
-              onToggleTheme={toggleTheme}
-            />
+              {page === 'settings' && snapshot && (
+                <SettingsPage
+                  snapshot={snapshot}
+                  onRefresh={refresh}
+                  onNavigate={setPage}
+                />
+              )}
+            </>
           )}
         </main>
 
-        <MobileBottomNav activePage={page} onNavigate={setPage} />
+        <MobileBottomNav page={page} onSelect={setPage} />
       </div>
     </div>
   );
-};
+}
 
 export default App;

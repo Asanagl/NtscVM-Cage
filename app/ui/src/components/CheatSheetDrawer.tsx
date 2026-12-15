@@ -1,98 +1,63 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, CornerDownLeft, X } from 'lucide-react';
+import { Check, Copy, CornerDownLeft, Terminal, X } from 'lucide-react';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
 
-interface CheatItem {
-  label: string;
+interface CheatSheetItem {
+  id: string;
+  titleKey: string;
   cmd: string;
-  desc: string;
 }
 
-interface CheatCategory {
-  key: 'nc' | 'tcpdump' | 'dns' | 'netns';
-  items: CheatItem[];
+interface CheatSheetCategory {
+  id: 'nc' | 'tcpdump' | 'dns' | 'netns';
+  labelKey: string;
+  items: CheatSheetItem[];
 }
 
-const CHEAT_CATEGORIES: CheatCategory[] = [
+const CATEGORIES: CheatSheetCategory[] = [
   {
-    key: 'nc',
+    id: 'nc',
+    labelKey: 'cheatsheet.cats.nc',
     items: [
+      { id: 'nc-listen', titleKey: 'cheatsheet.items.ncListen', cmd: 'nc -lvnp 9000' },
+      { id: 'nc-connect', titleKey: 'cheatsheet.items.ncConnect', cmd: 'nc -nv 10.0.2.2 9000' },
       {
-        label: 'TCP Listen (:9000)',
-        cmd: 'nc -lvnp 9000',
-        desc: 'Start a raw TCP listener on port 9000',
+        id: 'socat-relay',
+        titleKey: 'cheatsheet.items.socatRelay',
+        cmd: 'socat TCP-LISTEN:8080,fork,reuseaddr TCP:127.0.0.1:80',
       },
       {
-        label: 'TCP Connect & Send HTTP',
-        cmd: 'printf "GET / HTTP/1.1\\r\\nHost: example.com\\r\\n\\r\\n" | nc example.com 80',
-        desc: 'Craft a raw HTTP/1.1 request over TCP',
-      },
-      {
-        label: 'UDP Echo Server',
-        cmd: 'nc -ulvnp 9001',
-        desc: 'Listen for raw UDP datagrams',
+        id: 'socat-pty',
+        titleKey: 'cheatsheet.items.socatPty',
+        cmd: 'socat file:$(tty),raw,echo=0 tcp-listen:4444',
       },
     ],
   },
   {
-    key: 'tcpdump',
+    id: 'tcpdump',
+    labelKey: 'cheatsheet.cats.tcpdump',
     items: [
-      {
-        label: 'TCP 3-Way Handshake',
-        cmd: 'sudo tcpdump -i eth0 -nn "tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0"',
-        desc: 'Observe SYN / SYN-ACK / FIN / RST flags',
-      },
-      {
-        label: 'ARP & ICMP Only',
-        cmd: 'sudo tcpdump -i eth0 -nn -e "arp or icmp"',
-        desc: 'Inspect L2 MAC headers and ICMP echo',
-      },
-      {
-        label: 'DNS & HTTP Capture to .pcapng',
-        cmd: 'sudo tcpdump -i eth0 -nn "port 53 or port 80" -w ~/captures/lab.pcapng',
-        desc: 'Save packets for Wireshark analysis',
-      },
+      { id: 'tcpdump-any', titleKey: 'cheatsheet.items.tcpdumpAny', cmd: 'sudo tcpdump -ni any -s0 -w /home/ntsc/captures/lab.pcapng' },
+      { id: 'tcpdump-hex', titleKey: 'cheatsheet.items.tcpdumpHex', cmd: 'sudo tcpdump -nnXXi any port 8080' },
+      { id: 'tshark-http', titleKey: 'cheatsheet.items.tsharkHttp', cmd: 'tshark -i any -Y http.request -T fields -e http.host -e http.request.uri' },
     ],
   },
   {
-    key: 'dns',
+    id: 'dns',
+    labelKey: 'cheatsheet.cats.dns',
     items: [
-      {
-        label: 'Iterative Trace from Root',
-        cmd: 'dig +trace www.debian.org',
-        desc: 'Follow root -> TLD -> authoritative DNS servers',
-      },
-      {
-        label: 'Query Specific Resolver (SLIRP DNS)',
-        cmd: 'dig @10.0.2.3 example.com A +stats',
-        desc: 'Query QEMU SLIRP built-in DNS 10.0.2.3',
-      },
+      { id: 'dig-axfr', titleKey: 'cheatsheet.items.digAxfr', cmd: 'dig @127.0.0.1 axfr lab.local' },
+      { id: 'curl-trace', titleKey: 'cheatsheet.items.curlTrace', cmd: 'curl -i -sS http://127.0.0.1:80/' },
     ],
   },
   {
-    key: 'netns',
+    id: 'netns',
+    labelKey: 'cheatsheet.cats.netns',
     items: [
-      {
-        label: '2-Host veth + Bridge Topology',
-        cmd: [
-          'sudo ip netns add h1 && sudo ip netns add h2',
-          'sudo ip link add br0 type bridge && sudo ip link set br0 up',
-          'sudo ip link add veth1 type veth peer name br-veth1',
-          'sudo ip link add veth2 type veth peer name br-veth2',
-          'sudo ip link set veth1 netns h1 && sudo ip link set veth2 netns h2',
-          'sudo ip link set br-veth1 master br0 up && sudo ip link set br-veth2 master br0 up',
-          'sudo ip -n h1 addr add 192.168.50.1/24 dev veth1 && sudo ip -n h1 link set veth1 up',
-          'sudo ip -n h2 addr add 192.168.50.2/24 dev veth2 && sudo ip -n h2 link set veth2 up',
-          'sudo ip netns exec h1 ping -c 3 192.168.50.2',
-        ].join(' && \\\n'),
-        desc: 'Build an isolated virtual switch with two Linux hosts inside the VM',
-      },
-      {
-        label: 'Simulate 100ms Delay + 5% Loss (netem)',
-        cmd: 'sudo tc qdisc add dev eth0 root netem delay 100ms 20ms loss 5%',
-        desc: 'Emulate WAN latency & packet loss (remove with: sudo tc qdisc del dev eth0 root)',
-      },
+      { id: 'ss-listen', titleKey: 'cheatsheet.items.ssListen', cmd: 'ss -tulpn' },
+      { id: 'ip-addr', titleKey: 'cheatsheet.items.ipAddr', cmd: 'ip -br addr' },
+      { id: 'python-http', titleKey: 'cheatsheet.items.pythonHttp', cmd: 'python3 -m http.server 8000' },
     ],
   },
 ];
@@ -100,37 +65,50 @@ const CHEAT_CATEGORIES: CheatCategory[] = [
 interface CheatSheetDrawerProps {
   open: boolean;
   onClose: () => void;
-  onPasteCommand: (cmd: string) => void;
+  onSendToTerminal: (cmd: string) => void;
 }
 
 export const CheatSheetDrawer: React.FC<CheatSheetDrawerProps> = React.memo(
-  ({ open, onClose, onPasteCommand }) => {
+  ({ open, onClose, onSendToTerminal }) => {
     const { t } = useTranslation();
-    const [copiedKey, setCopiedKey] = useState<string | null>(null);
+    const [activeCat, setActiveCat] = useState<CheatSheetCategory['id']>('nc');
+    const [copiedId, setCopiedId] = useState<string | null>(null);
     const { schedule } = useSafeTimeout();
+
+    useEffect(() => {
+      if (!open) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          onClose();
+        }
+      };
+      document.addEventListener('keydown', onKey);
+      return () => document.removeEventListener('keydown', onKey);
+    }, [open, onClose]);
 
     if (!open) return null;
 
-    const handleCopy = async (id: string, text: string) => {
-      try {
-        await navigator.clipboard?.writeText(text);
-      } catch {
-        // ignore clipboard denial in headless tests
-      }
-      setCopiedKey(id);
-      schedule(() => setCopiedKey(null), 1500);
+    const currentCat = CATEGORIES.find((c) => c.id === activeCat) ?? CATEGORIES[0];
+
+    const handleCopy = async (id: string, cmd: string) => {
+      await navigator.clipboard?.writeText(cmd).catch(() => {});
+      setCopiedId(id);
+      schedule(() => setCopiedId(null), 1400);
     };
 
     return (
-      <aside aria-label={t('terminal.cheatSheetTitle')} className="cheatsheet-drawer">
+      <aside className="cheatsheet-drawer" aria-label={t('cheatsheet.title')}>
         <div className="cheatsheet-head">
-          <span style={{ fontSize: 13, fontWeight: 600 }}>{t('terminal.cheatSheetTitle')}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Terminal size={15} style={{ color: 'var(--accent-blue)' }} />
+            <span style={{ fontWeight: 600, fontSize: 13 }}>{t('cheatsheet.title')}</span>
+          </div>
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
-            style={{ padding: '0 6px' }}
+            className="icon-btn square"
             onClick={onClose}
-            aria-label={t('app.closeMenu')}
+            aria-label={t('dialog.cancel')}
           >
             <X size={14} />
           </button>
@@ -138,59 +116,47 @@ export const CheatSheetDrawer: React.FC<CheatSheetDrawerProps> = React.memo(
 
         <div
           style={{
-            padding: '8px 16px',
+            padding: '10px 14px',
             borderBottom: '1px solid var(--border)',
-            fontSize: 12,
-            color: 'var(--text-secondary)',
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 6,
           }}
         >
-          {t('terminal.cheatSheetHint')}
+          {CATEGORIES.map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              className={`btn btn-sm ${activeCat === cat.id ? 'btn-primary' : ''}`}
+              onClick={() => setActiveCat(cat.id)}
+            >
+              {t(cat.labelKey)}
+            </button>
+          ))}
         </div>
 
         <div className="cheatsheet-body">
-          {CHEAT_CATEGORIES.map((cat) => (
-            <div key={cat.key}>
-              <h3 className="section-label" style={{ marginBottom: 8 }}>
-                {t(`terminal.categories.${cat.key}`)}
-              </h3>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {cat.items.map((item, idx) => {
-                  const id = `${cat.key}-${idx}`;
-                  return (
-                    <div key={id} className="cheat-card">
-                      <div className="row-between" style={{ gap: 6 }}>
-                        <span style={{ fontSize: 12, fontWeight: 600 }}>{item.label}</span>
-                      </div>
-                      <pre className="cheat-code">{item.cmd}</pre>
-                      <p
-                        className="text-secondary"
-                        style={{ margin: '0 0 8px', fontSize: 11, lineHeight: 1.45 }}
-                      >
-                        {item.desc}
-                      </p>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={() => handleCopy(id, item.cmd)}
-                          title={t('terminal.copy')}
-                        >
-                          {copiedKey === id ? <Check size={12} /> : <Copy size={12} />}
-                          {copiedKey === id ? t('wizard.copied') : t('terminal.copy')}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-primary"
-                          onClick={() => onPasteCommand(item.cmd)}
-                          title={t('terminal.pasteToTerm')}
-                        >
-                          <CornerDownLeft size={12} />
-                          {t('terminal.pasteToTerm')}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+          {currentCat.items.map((item) => (
+            <div key={item.id} className="cheat-card">
+              <div style={{ fontSize: 12, fontWeight: 600 }}>{t(item.titleKey)}</div>
+              <pre className="cheat-code">{item.cmd}</pre>
+              <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => handleCopy(item.id, item.cmd)}
+                >
+                  {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
+                  <span>{copiedId === item.id ? t('cheatsheet.copied') : t('cheatsheet.copy')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => onSendToTerminal(item.cmd)}
+                >
+                  <CornerDownLeft size={12} />
+                  <span>{t('cheatsheet.paste')}</span>
+                </button>
               </div>
             </div>
           ))}

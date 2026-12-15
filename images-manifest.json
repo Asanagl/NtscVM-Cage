@@ -1,14 +1,16 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "channel": "stable",
-  "updatedAt": "2026-12-07T00:00:00Z",
+  "updatedAt": "2026-12-15T00:00:00Z",
   "images": [
     {
       "id": "debian13-base",
+      "distro": "debian13",
+      "kind": "prebuilt",
       "variant": "base",
       "version": "0.1.0",
       "filename": "debian13-base-0.1.0.qcow2",
-      "description": "Debian 13 (Trixie) minimal CLI & networking lab base image with ntscvm-agent, openssh-server, and full CLI network toolkit",
+      "description": "Debian 13 (Trixie) prebuilt CLI & networking lab base image with ntscvm-agent",
       "backingFile": null,
       "format": "qcow2",
       "compression": "zlib",
@@ -34,10 +36,12 @@
     },
     {
       "id": "debian13-desktop",
+      "distro": "debian13",
+      "kind": "prebuilt",
       "variant": "desktop",
       "version": "0.1.0",
       "filename": "debian13-desktop-0.1.0.qcow2",
-      "description": "Debian 13 (Trixie) XFCE4 + TigerVNC/noVNC + xrdp + Wireshark (non-root capture) + Firefox ESR incremental overlay layer",
+      "description": "Debian 13 (Trixie) XFCE4 + TigerVNC/noVNC + xrdp + Wireshark + Firefox ESR overlay",
       "backingFile": "debian13-base-0.1.0.qcow2",
       "format": "qcow2",
       "compression": "zlib",
@@ -58,6 +62,172 @@
           "priority": 2,
           "region": "cn",
           "url": "https://gh-proxy.com/https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/debian13-desktop-0.1.0.qcow2"
+        }
+      ]
+    },
+    {
+      "id": "debian13-cloud",
+      "distro": "debian13",
+      "kind": "cloud",
+      "variant": "base",
+      "version": "trixie-latest",
+      "filename": "debian13-cloud-amd64.qcow2",
+      "description": "Debian 13 (Trixie) official GenericCloud qcow2 image (NoCloud auto-provisioned)",
+      "backingFile": null,
+      "format": "qcow2",
+      "compression": "zlib",
+      "virtualSizeBytes": 34359738368,
+      "sizeBytes": 360000000,
+      "algorithm": "SHA512",
+      "sha256": "",
+      "checksumUrl": "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS",
+      "checksumFilename": "debian-13-genericcloud-amd64.qcow2",
+      "status": "ready",
+      "mirrors": [
+        {
+          "name": "ustc",
+          "priority": 1,
+          "region": "cn",
+          "url": "https://mirrors.ustc.edu.cn/debian-cdimage/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+        },
+        {
+          "name": "debian-official",
+          "priority": 2,
+          "region": "global",
+          "url": "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+        }
+      ]
+    },
+    {
+      "id": "ubuntu2404-cloud",
+      "distro": "ubuntu2404",
+      "kind": "cloud",
+      "variant": "base",
+      "version": "24.04-noble",
+      "filename": "ubuntu2404-cloud-amd64.qcow2",
+      "description": "Ubuntu 24.04 LTS (Noble Numbat) official cloud image (NoCloud auto-provisioned)",
+      "backingFile": null,
+      "format": "qcow2",
+      "compression": "zlib",
+      "virtualSizeBytes": 34359738368,
+      "sizeBytes": 620000000,
+      "algorithm": "SHA256",
+      "sha256": "",
+      "checksumUrl": "https://cloud-images.ubuntu.com/noble/current/SHA256SUMS",
+      "checksumFilename": "noble-server-cloudimg-amd64.img",
+      "status": "ready",
+      "mirrors": [
+        {
+          "name": "tuna",
+          "priority": 1,
+          "region": "cn",
+          "url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img"
+        },
+        {
+          "name": "ustc",
+          "priority": 2,
+          "region": "cn",
+          "url": "https://mirrors.ustc.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img"
+        },
+        {
+          "name": "ubuntu-official",
+          "priority": 3,
+          "region": "global",
+          "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+        }
+      ]
+    },
+    {
+      "id": "centos-stream9-cloud",
+      "distro": "centos_stream9",
+      "kind": "cloud",
+      "variant": "base",
+      "version": "9-stream",
+      "filename": "centos-stream9-cloud-amd64.qcow2",
+      "description": "CentOS Stream 9 official GenericCloud qcow2 image (NoCloud auto-provisioned)",
+      "backingFile": null,
+      "format": "qcow2",
+      "compression": "zlib",
+      "virtualSizeBytes": 34359738368,
+      "sizeBytes": 920000000,
+      "algorithm": "SHA256",
+      "sha256": "",
+      "checksumUrl": "https://cloud.centos.org/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2.SHA256SUM",
+      "checksumFilename": "CentOS-Stream-GenericCloud-9-*.x86_64.qcow2",
+      "status": "ready",
+      "mirrors": [
+        {
+          "name": "centos-official",
+          "priority": 1,
+          "region": "global",
+          "url": "https://cloud.centos.org/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2"
+        }
+      ]
+    },
+    {
+      "id": "fedora42-cloud",
+      "distro": "fedora42",
+      "kind": "cloud",
+      "variant": "base",
+      "version": "42-1.1",
+      "filename": "fedora42-cloud-amd64.qcow2",
+      "description": "Fedora Cloud 42 official Generic qcow2 image (NoCloud auto-provisioned)",
+      "backingFile": null,
+      "format": "qcow2",
+      "compression": "zlib",
+      "virtualSizeBytes": 34359738368,
+      "sizeBytes": 540000000,
+      "algorithm": "SHA256",
+      "sha256": "",
+      "checksumUrl": "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Cloud/x86_64/images/Fedora-Cloud-42-1.1-x86_64-CHECKSUM",
+      "checksumFilename": "Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2",
+      "status": "ready",
+      "mirrors": [
+        {
+          "name": "tuna",
+          "priority": 1,
+          "region": "cn",
+          "url": "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
+        },
+        {
+          "name": "ustc",
+          "priority": 2,
+          "region": "cn",
+          "url": "https://mirrors.ustc.edu.cn/fedora/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
+        },
+        {
+          "name": "fedora-official",
+          "priority": 3,
+          "region": "global",
+          "url": "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
+        }
+      ]
+    },
+    {
+      "id": "kali-cloud",
+      "distro": "kali",
+      "kind": "cloud",
+      "variant": "base",
+      "version": "rolling-current",
+      "filename": "kali-cloud-amd64.qcow2",
+      "description": "Kali Linux Rolling official GenericCloud image (NoCloud auto-provisioned)",
+      "backingFile": null,
+      "format": "qcow2",
+      "archiveFormat": "tar.xz",
+      "compression": "zlib",
+      "virtualSizeBytes": 34359738368,
+      "sizeBytes": 480000000,
+      "algorithm": "SHA256",
+      "sha256": "",
+      "checksumUrl": "https://kali.download/cloud-images/current/SHA256SUMS",
+      "checksumFilename": "kali-linux-*-cloud-genericcloud-amd64.tar.xz",
+      "status": "ready",
+      "mirrors": [
+        {
+          "name": "kali-official",
+          "priority": 1,
+          "region": "global",
+          "url": "https://kali.download/cloud-images/current/{{FILENAME}}"
         }
       ]
     }

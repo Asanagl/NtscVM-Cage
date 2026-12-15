@@ -11,9 +11,14 @@ from typing import Any, Protocol
 
 if os.name == "posix":
     import fcntl
+    import grp
     import pty
     import pwd
     import termios
+
+
+class GuestUserUnavailableError(RuntimeError):
+    """Raised when the unprivileged guest user `ntsc` does not exist on POSIX."""
 
 
 def get_ntsc_identity() -> tuple[int, int, list[int], str, str] | None:
@@ -85,20 +90,35 @@ class PosixPtySession:
         return b""
 
     async def write(self, data: bytes) -> None:
-        if not self._closed and data:
-            await asyncio.to_thread(os.write, self._master_fd, data)
+        if self._closed or not data:
+            return
+        def _write_all() -> None:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(self._master_fd, view[written:])
+                if n <= 0:
+                    break
+                written += n
+        try:
+            await asyncio.to_thread(_write_all)
+        except OSError:
+            self._closed = True
 
     def resize(self, cols: int, rows: int) -> None:
         if self._closed:
             return
         c, r = clamp_dimensions(cols, rows)
         winsize = struct.pack("HHHH", r, c, 0, 0)
-        fcntl.ioctl(self._master_fd, termios.TIOCSWINSZ, winsize)
+        with contextlib.suppress(OSError):
+            fcntl.ioctl(self._master_fd, termios.TIOCSWINSZ, winsize)
 
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        with contextlib.suppress(Exception):
+            asyncio.get_running_loop().remove_reader(self._master_fd)
         try:
             os.close(self._master_fd)
         except OSError:
@@ -167,27 +187,31 @@ async def spawn_pty_shell(
     """Spawn an interactive shell session (POSIX PTY on Linux, pipe shim on Windows)."""
     c, r = clamp_dimensions(cols, rows)
     if os.name == "posix":
+        ident = get_ntsc_identity()
+        if ident is None:
+            raise GuestUserUnavailableError("Guest user 'ntsc' does not exist")
+        uid, gid, extra_gids, home_dir, shell = ident
         master_fd, slave_fd = pty.openpty()
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NTSCVM_")}
         env.setdefault("TERM", "xterm-256color")
 
-        ident = get_ntsc_identity()
         kwargs: dict[str, Any] = {}
-        shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
-        work_dir = cwd or ("/home/ntsc" if os.path.isdir("/home/ntsc") else "/")
+        work_dir = cwd or (home_dir if os.path.isdir(home_dir) else "/")
+        env["HOME"] = home_dir
+        env["USER"] = "ntsc"
+        env["LOGNAME"] = "ntsc"
+        env["SHELL"] = shell
 
-        if ident is not None:
-            uid, gid, extra_gids, home_dir, shell = ident
-            env["HOME"] = home_dir
-            env["USER"] = "ntsc"
-            env["LOGNAME"] = "ntsc"
-            env["SHELL"] = shell
-            if cwd is None and os.path.isdir(home_dir):
-                work_dir = home_dir
-            if os.geteuid() == 0:
-                kwargs["user"] = uid
-                kwargs["group"] = gid
-                kwargs["extra_groups"] = extra_gids
+        if os.geteuid() == 0:
+            tty_gid = gid
+            with contextlib.suppress(KeyError):
+                tty_gid = grp.getgrnam("tty").gr_gid
+            with contextlib.suppress(OSError):
+                os.fchown(slave_fd, uid, tty_gid)
+                os.fchmod(slave_fd, 0o620)
+            kwargs["user"] = uid
+            kwargs["group"] = gid
+            kwargs["extra_groups"] = extra_gids
 
         def _setup_ctty() -> None:
             os.setsid()

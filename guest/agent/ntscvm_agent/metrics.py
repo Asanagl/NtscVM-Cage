@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 INTERNAL_EXCLUDED_PORTS = frozenset({7700, 5901})
+INODE_CACHE_TTL_SEC = 15.0
+IFACE_CACHE_TTL_SEC = 30.0
+DISK_CACHE_TTL_SEC = 10.0
 
 
 @dataclass
@@ -64,6 +67,11 @@ class MetricsCollector:
         self.home_root = home_root
         self._start_monotonic = time.monotonic()
         self._last_cpu: CpuSample | None = None
+        self._cached_listen_inodes: frozenset[str] = frozenset()
+        self._cached_inode_to_proc: dict[str, tuple[int, str]] = {}
+        self._inode_cache_ts: float = 0.0
+        self._cached_iface: tuple[float, str] | None = None
+        self._cached_disk: tuple[float, dict[str, int]] | None = None
 
     def uptime_sec(self) -> int:
         return int(time.monotonic() - self._start_monotonic)
@@ -110,20 +118,35 @@ class MetricsCollector:
         pct = round((used / total) * 100.0, 2) if total > 0 else 0.0
         return {"total_bytes": total, "used_bytes": used, "percent": pct}
 
-    def read_disk(self) -> dict[str, int]:
+    def read_disk(self, force: bool = False) -> dict[str, int]:
+        now = time.monotonic()
+        if not force and self._cached_disk is not None:
+            cached_ts, cached_val = self._cached_disk
+            if (now - cached_ts) < DISK_CACHE_TTL_SEC:
+                return dict(cached_val)
         root_target = Path("/") if os.name == "posix" else Path.cwd()
         home_target = self.home_root if self.home_root.exists() else root_target
         root_usage = shutil.disk_usage(root_target)
         home_usage = shutil.disk_usage(home_target)
-        return {
+        res = {
             "root_total_bytes": root_usage.total,
             "root_used_bytes": root_usage.used,
             "home_total_bytes": home_usage.total,
             "home_used_bytes": home_usage.used,
         }
+        self._cached_disk = (now, res)
+        return dict(res)
 
     def read_net_counters(self, interface: str | None = None) -> dict[str, Any]:
-        iface = interface or detect_primary_interface(self.sys_net_root, self.proc_root)
+        if interface is not None:
+            iface = interface
+        else:
+            now = time.monotonic()
+            if self._cached_iface is not None and (now - self._cached_iface[0]) < IFACE_CACHE_TTL_SEC:
+                iface = self._cached_iface[1]
+            else:
+                iface = detect_primary_interface(self.sys_net_root, self.proc_root)
+                self._cached_iface = (now, iface)
         stats_dir = self.sys_net_root / iface / "statistics"
         rx_path = stats_dir / "rx_bytes"
         tx_path = stats_dir / "tx_bytes"
@@ -142,9 +165,8 @@ class MetricsCollector:
         self,
         excluded_ports: frozenset[int] = INTERNAL_EXCLUDED_PORTS,
     ) -> list[dict[str, Any]]:
-        """Parse /proc/net/{tcp,tcp6,udp,udp6} and map inodes to process names."""
-        inode_to_proc = _map_socket_inodes(self.proc_root)
-        results: list[dict[str, Any]] = []
+        """Parse /proc/net/{tcp,tcp6,udp,udp6} and map inodes to process names lazily."""
+        raw_entries: list[tuple[str, str, int, str]] = []
         seen: set[tuple[str, str, int]] = set()
 
         specs = [
@@ -174,16 +196,40 @@ class MetricsCollector:
                 if key in seen:
                     continue
                 seen.add(key)
-                pid, proc_name = inode_to_proc.get(inode, (None, None))
-                results.append(
-                    {
-                        "protocol": proto,
-                        "bind_addr": addr,
-                        "port": port,
-                        "pid": pid,
-                        "process": proc_name,
-                    }
-                )
+                raw_entries.append((proto, addr, port, inode))
+
+        target_inodes = frozenset(inode for _, _, _, inode in raw_entries if inode and inode != "0")
+        if not target_inodes:
+            self._cached_listen_inodes = frozenset()
+            self._cached_inode_to_proc = {}
+            self._inode_cache_ts = time.monotonic()
+            inode_to_proc: dict[str, tuple[int, str]] = {}
+        else:
+            now = time.monotonic()
+            cache_valid = (
+                target_inodes == self._cached_listen_inodes
+                and (now - self._inode_cache_ts) < INODE_CACHE_TTL_SEC
+            )
+            if cache_valid:
+                inode_to_proc = self._cached_inode_to_proc
+            else:
+                inode_to_proc = _map_socket_inodes(self.proc_root, target_inodes=target_inodes)
+                self._cached_listen_inodes = target_inodes
+                self._cached_inode_to_proc = inode_to_proc
+                self._inode_cache_ts = now
+
+        results: list[dict[str, Any]] = []
+        for proto, addr, port, inode in raw_entries:
+            pid, proc_name = inode_to_proc.get(inode, (None, None))
+            results.append(
+                {
+                    "protocol": proto,
+                    "bind_addr": addr,
+                    "port": port,
+                    "pid": pid,
+                    "process": proc_name,
+                }
+            )
 
         results.sort(key=lambda item: (item["port"], item["protocol"], item["bind_addr"]))
         return results
@@ -212,29 +258,32 @@ def _decode_proc_addr(hex_addr_port: str, is_v6: bool) -> tuple[str, int]:
     return str(addr), port
 
 
-def _map_socket_inodes(proc_root: Path) -> dict[str, tuple[int, str]]:
-    """Map socket inode strings to (pid, comm) using /proc/<pid>/fd."""
+def _map_socket_inodes(
+    proc_root: Path,
+    target_inodes: frozenset[str] | None = None,
+) -> dict[str, tuple[int, str]]:
+    """Map socket inode strings to (pid, comm) using /proc/<pid>/fd with optional target filtering and early exit."""
     mapping: dict[str, tuple[int, str]] = {}
     if not proc_root.is_dir():
         return mapping
+    if target_inodes is not None and not target_inodes:
+        return mapping
+    target_count = len(target_inodes) if target_inodes is not None else None
     try:
-        entries = list(proc_root.iterdir())
+        entries = sorted(
+            (e for e in proc_root.iterdir() if e.name.isdigit()),
+            key=lambda e: int(e.name),
+        )
     except OSError:
         return mapping
     for entry in entries:
-        if not entry.name.isdigit():
-            continue
         pid = int(entry.name)
         comm_path = entry / "comm"
         fd_dir = entry / "fd"
         try:
             if not fd_dir.is_dir():
                 continue
-            comm = (
-                comm_path.read_text(encoding="utf-8", errors="replace").strip()
-                if comm_path.is_file()
-                else "unknown"
-            )
+            comm: str | None = None
             for fd in fd_dir.iterdir():
                 try:
                     target = os.readlink(fd)
@@ -242,7 +291,17 @@ def _map_socket_inodes(proc_root: Path) -> dict[str, tuple[int, str]]:
                     continue
                 if target.startswith("socket:[") and target.endswith("]"):
                     inode = target[8:-1]
+                    if target_inodes is not None and inode not in target_inodes:
+                        continue
+                    if comm is None:
+                        comm = (
+                            comm_path.read_text(encoding="utf-8", errors="replace").strip()
+                            if comm_path.is_file()
+                            else "unknown"
+                        )
                     mapping[inode] = (pid, comm)
+                    if target_count is not None and len(mapping) >= target_count:
+                        return mapping
         except OSError:
             continue
     return mapping

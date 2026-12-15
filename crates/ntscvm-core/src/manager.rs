@@ -2,8 +2,8 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
 use tokio::process::{Child, Command as TokioCommand};
@@ -67,6 +67,16 @@ struct LiveSession {
     job: Option<JobObject>,
     qmp: Option<QmpClient>,
     last_net_sample: Option<(Instant, u64, u64)>,
+    cached_agent: Option<(u16, String, AgentClient)>,
+}
+
+type CachedConfig = (Option<SystemTime>, u64, Instant, Arc<VmConfig>);
+const CONFIG_CACHE_MAX_AGE: Duration = Duration::from_secs(5);
+
+fn config_fingerprint(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.modified().ok(), meta.len()))
 }
 
 /// High-level VM lifecycle and port-forwarding orchestrator shared by `ntscvm-cli` and Tauri v2.
@@ -75,6 +85,7 @@ pub struct VmManager {
     lifecycle_lock: Mutex<()>,
     held_instance_lock: StdMutex<Option<InstanceLock>>,
     session: Mutex<LiveSession>,
+    config_cache: StdMutex<Option<CachedConfig>>,
 }
 
 impl VmManager {
@@ -89,6 +100,7 @@ impl VmManager {
             lifecycle_lock: Mutex::new(()),
             held_instance_lock: StdMutex::new(None),
             session: Mutex::new(LiveSession::default()),
+            config_cache: StdMutex::new(None),
         }
     }
 
@@ -122,13 +134,35 @@ impl VmManager {
         Ok(Some(lock))
     }
 
+    fn refresh_config_cache(&self, cfg: &VmConfig) {
+        if let Some((mtime, len)) = config_fingerprint(&self.base_paths.config_file())
+            && let Ok(mut guard) = self.config_cache.lock()
+        {
+            *guard = Some((mtime, len, Instant::now(), Arc::new(cfg.clone())));
+        }
+    }
+
     pub fn load_config(&self) -> CoreResult<VmConfig> {
-        load_config(&self.base_paths)
+        let cfg_path = self.base_paths.config_file();
+        if let Some((mtime, len)) = config_fingerprint(&cfg_path)
+            && let Ok(guard) = self.config_cache.lock()
+            && let Some((c_mtime, c_len, c_at, ref c_cfg)) = *guard
+            && c_mtime == mtime
+            && c_len == len
+            && c_at.elapsed() < CONFIG_CACHE_MAX_AGE
+        {
+            return Ok(c_cfg.as_ref().clone());
+        }
+
+        let cfg = load_config(&self.base_paths)?;
+        self.refresh_config_cache(&cfg);
+        Ok(cfg)
     }
 
     pub fn save_config(&self, config: &VmConfig) -> CoreResult<VmConfig> {
         validate_config(config)?;
         save_config(&self.base_paths, config)?;
+        self.refresh_config_cache(config);
         Ok(config.clone())
     }
 
@@ -136,13 +170,20 @@ impl VmManager {
     where
         F: FnOnce(&mut VmConfig) -> CoreResult<()>,
     {
-        mutate_config(&self.base_paths, f)
+        let cfg = mutate_config(&self.base_paths, f)?;
+        self.refresh_config_cache(&cfg);
+        Ok(cfg)
+    }
+
+    /// Resolve effective `AppPaths` for an already-loaded `VmConfig`.
+    pub fn effective_paths_for(&self, cfg: &VmConfig) -> AppPaths {
+        resolve_paths_with_config(&self.base_paths, cfg)
     }
 
     /// Resolve effective `AppPaths` taking `config.storage_dir` into account.
     pub fn effective_paths(&self) -> CoreResult<AppPaths> {
         let cfg = self.load_config()?;
-        Ok(resolve_paths_with_config(&self.base_paths, &cfg))
+        Ok(self.effective_paths_for(&cfg))
     }
 
     pub fn doctor(&self) -> CoreResult<crate::arch::DoctorReport> {
@@ -572,10 +613,12 @@ impl VmManager {
         Ok(instance)
     }
 
-    pub fn read_runtime_state(&self) -> CoreResult<RuntimeState> {
-        let cfg = self.load_config()?;
-        let paths = resolve_paths_with_config(&self.base_paths, &cfg);
-        let inst = self.resolve_active_instance(&cfg);
+    pub fn read_runtime_state_with(
+        &self,
+        cfg: &VmConfig,
+        paths: &AppPaths,
+    ) -> CoreResult<RuntimeState> {
+        let inst = self.resolve_active_instance(cfg);
         let file = paths.instance_runtime_state_file(&inst.id);
         let legacy_file = paths.runtime_state_file();
         let target_file = if file.is_file() {
@@ -584,7 +627,7 @@ impl VmManager {
             legacy_file
         } else {
             let local_img = find_local_distro_image(
-                &paths,
+                paths,
                 inst.distro,
                 if inst.legacy_prebuilt {
                     Some(inst.tier)
@@ -613,6 +656,12 @@ impl VmManager {
             rt.instance_id = inst.id;
         }
         Ok(rt)
+    }
+
+    pub fn read_runtime_state(&self) -> CoreResult<RuntimeState> {
+        let cfg = self.load_config()?;
+        let paths = self.effective_paths_for(&cfg);
+        self.read_runtime_state_with(&cfg, &paths)
     }
 
     fn persist_runtime_state(&self, paths: &AppPaths, state: &RuntimeState) -> CoreResult<()> {
@@ -647,9 +696,43 @@ impl VmManager {
         AgentClient::new(port, token)
     }
 
-    /// Fetch live `HealthSnapshot` from Guest Agent, computing RX/TX bytes-per-second deltas.
-    pub async fn guest_health(&self) -> CoreResult<HealthSnapshot> {
-        let client = self.agent_client()?;
+    /// Return a pooled `AgentClient` reusing HTTP keep-alive connections for unchanged `(port, token)`.
+    pub async fn cached_agent_client_for(&self, port: u16, token: &str) -> CoreResult<AgentClient> {
+        {
+            let session = self.session.lock().await;
+            if let Some((c_port, ref c_token, ref client)) = session.cached_agent
+                && c_port == port
+                && c_token == token
+            {
+                return Ok(client.clone());
+            }
+        }
+        let client = AgentClient::new(port, token)?;
+        let mut session = self.session.lock().await;
+        session.cached_agent = Some((port, token.to_string(), client.clone()));
+        Ok(client)
+    }
+
+    /// Fetch live `HealthSnapshot` using an already-resolved `RuntimeState` and pooled `AgentClient`.
+    pub async fn guest_health_for_runtime(&self, rt: &RuntimeState) -> CoreResult<HealthSnapshot> {
+        if !matches!(rt.state, VmState::Running | VmState::Starting) {
+            return Err(CoreError::AgentError {
+                status: None,
+                message: format!("VM is not running (state: {})", rt.state),
+            });
+        }
+        let port = rt.agent_port.ok_or_else(|| CoreError::AgentError {
+            status: None,
+            message: "VM is not running (no agent_port in runtime.json)".into(),
+        })?;
+        let token = rt
+            .agent_token
+            .as_deref()
+            .ok_or_else(|| CoreError::AgentError {
+                status: None,
+                message: "VM is not running (no agent_token in runtime.json)".into(),
+            })?;
+        let client = self.cached_agent_client_for(port, token).await?;
         let wire = client.healthz().await?;
         let now = Instant::now();
 
@@ -666,6 +749,61 @@ impl VmManager {
         session.last_net_sample = Some((now, wire.network.rx_bytes, wire.network.tx_bytes));
 
         Ok(HealthSnapshot::from_agent_wire(&wire, rx_bps, tx_bps))
+    }
+
+    /// Fetch live `HealthSnapshot` from Guest Agent, computing RX/TX bytes-per-second deltas.
+    pub async fn guest_health(&self) -> CoreResult<HealthSnapshot> {
+        let rt = self.read_runtime_state()?;
+        self.guest_health_for_runtime(&rt).await
+    }
+
+    /// Reconcile runtime status using an already-loaded `VmConfig` and `AppPaths` to avoid extra disk I/O.
+    pub async fn status_with(&self, cfg: &VmConfig, paths: &AppPaths) -> CoreResult<RuntimeState> {
+        let mut rt = self.read_runtime_state_with(cfg, paths)?;
+        let mut session = self.session.lock().await;
+
+        let mut died = false;
+        if let Some(ref mut child) = session.child {
+            if let Ok(Some(_exit_status)) = child.try_wait() {
+                session.child = None;
+                session.job = None;
+                session.qmp = None;
+                session.cached_agent = None;
+                session.last_net_sample = None;
+                died = true;
+            }
+        } else if rt.state.is_active() {
+            match rt.qemu_pid {
+                Some(pid) if is_pid_alive(pid) => {}
+                _ => {
+                    session.cached_agent = None;
+                    session.last_net_sample = None;
+                    died = true;
+                }
+            }
+        }
+
+        if died {
+            let id = if rt.instance_id.is_empty() {
+                "default"
+            } else {
+                rt.instance_id.as_str()
+            }
+            .to_string();
+            rt.state = VmState::Stopped;
+            rt.qemu_pid = None;
+            rt.agent_token = None;
+            rt.qmp_port = None;
+            rt.agent_port = None;
+            rt.ssh_port = None;
+            rt.novnc_port = None;
+            rt.rdp_port = None;
+            let _ = fs::remove_file(paths.instance_fw_cfg_file(&id));
+            let _ = fs::remove_file(paths.instance_qemu_pid_file(&id));
+            let _ = self.persist_runtime_state(paths, &rt);
+        }
+
+        Ok(rt)
     }
 
     /// Migrate heavy storage (`images/`, `vm/`, `downloads/`) to a new directory while VM is stopped,
@@ -1546,50 +1684,9 @@ impl VmManager {
 #[async_trait]
 impl VmLifecycle for VmManager {
     async fn status(&self) -> CoreResult<RuntimeState> {
-        let mut rt = self.read_runtime_state()?;
-        let mut session = self.session.lock().await;
-
-        let mut died = false;
-        if let Some(ref mut child) = session.child {
-            if let Ok(Some(_exit_status)) = child.try_wait() {
-                session.child = None;
-                session.job = None;
-                session.qmp = None;
-                died = true;
-            }
-        } else if rt.state.is_active() {
-            // Detached CLI VM or post-crash stale state: verify PID liveness via OS API.
-            match rt.qemu_pid {
-                Some(pid) if is_pid_alive(pid) => {}
-                _ => {
-                    died = true;
-                }
-            }
-        }
-
-        if died {
-            let id = if rt.instance_id.is_empty() {
-                "default"
-            } else {
-                rt.instance_id.as_str()
-            }
-            .to_string();
-            rt.state = VmState::Stopped;
-            rt.qemu_pid = None;
-            rt.agent_token = None;
-            rt.qmp_port = None;
-            rt.agent_port = None;
-            rt.ssh_port = None;
-            rt.novnc_port = None;
-            rt.rdp_port = None;
-            if let Ok(paths) = self.effective_paths() {
-                let _ = fs::remove_file(paths.instance_fw_cfg_file(&id));
-                let _ = fs::remove_file(paths.instance_qemu_pid_file(&id));
-                let _ = self.persist_runtime_state(&paths, &rt);
-            }
-        }
-
-        Ok(rt)
+        let cfg = self.load_config()?;
+        let paths = self.effective_paths_for(&cfg);
+        self.status_with(&cfg, &paths).await
     }
 
     async fn start(&self) -> CoreResult<RuntimeState> {
@@ -1615,6 +1712,7 @@ impl VmLifecycle for VmManager {
         let (mut qmp_opt, child_opt, job_opt) = {
             let mut session = self.session.lock().await;
             session.last_net_sample = None;
+            session.cached_agent = None;
             (session.qmp.take(), session.child.take(), session.job.take())
         };
 
@@ -1999,5 +2097,54 @@ mod tests {
         let after_del = mgr.delete_instance("inst-b").await.unwrap();
         assert_eq!(after_del.active_instance_id, "inst-a");
         assert!(!paths.instance_vm_dir("inst-b").exists());
+    }
+
+    #[test]
+    fn config_cache_reuses_unchanged_file_and_invalidates_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+        let mgr = VmManager::new(paths.clone());
+
+        let mut initial = mgr.load_config().unwrap();
+        initial.vcpus = 3;
+        save_config(&paths, &initial).unwrap();
+
+        let loaded1 = mgr.load_config().unwrap();
+        assert_eq!(loaded1.vcpus, 3);
+
+        // Mutating via VmManager refreshes cache immediately.
+        mgr.mutate_config(|c| {
+            c.vcpus = 4;
+            Ok(())
+        })
+        .unwrap();
+        let loaded2 = mgr.load_config().unwrap();
+        assert_eq!(loaded2.vcpus, 4);
+
+        // External disk write with different length/mtime invalidates cache.
+        let mut ext = loaded2;
+        ext.memory_mb = 4096;
+        ext.host_proxy_port = Some(7890);
+        save_config(&paths, &ext).unwrap();
+        let loaded3 = mgr.load_config().unwrap();
+        assert_eq!(loaded3.memory_mb, 4096);
+        assert_eq!(loaded3.host_proxy_port, Some(7890));
+    }
+
+    #[tokio::test]
+    async fn agent_client_cache_reuses_pool_and_resets_on_port_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        let mgr = VmManager::new(paths);
+
+        let c1 = mgr.cached_agent_client_for(17700, "tok-a").await.unwrap();
+        let c2 = mgr.cached_agent_client_for(17700, "tok-a").await.unwrap();
+        assert_eq!(c1.agent_port(), c2.agent_port());
+        assert_eq!(c1.token(), c2.token());
+
+        let c3 = mgr.cached_agent_client_for(17701, "tok-b").await.unwrap();
+        assert_eq!(c3.agent_port(), 17701);
+        assert_eq!(c3.token(), "tok-b");
     }
 }

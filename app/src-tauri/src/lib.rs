@@ -18,16 +18,18 @@ use ntscvm_core::secrets::{
 };
 use ntscvm_core::{
     AgentTransport, AppSnapshot, AptMirrorRequest, CaptureStartRequest, DesktopMode, DistroId,
-    DoctorReport, ExecRequest, HostMetricsSampler, ImageTier, MirrorProbe, PackageCatalogResponse,
-    PackageInstallRequest, PackageInstallResponse, PortForwardRule, Protocol, ProxyConfigRequest,
-    ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance, VmLifecycle, VmManager, VmState,
+    DoctorReport, ExecRequest, HostMetricsSampler, ImageTier, InstallDriveInfo, MirrorProbe,
+    PackageCatalogResponse, PackageInstallRequest, PackageInstallResponse, PortForwardRule,
+    Protocol, ProxyConfigRequest, ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance,
+    VmLifecycle, VmManager, VmState,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 pub struct AppState {
     pub manager: Arc<VmManager>,
-    pub host_sampler: Mutex<HostMetricsSampler>,
+    pub host_sampler: Arc<Mutex<HostMetricsSampler>>,
+    pub install_drive_cache: Mutex<Option<(PathBuf, InstallDriveInfo)>>,
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -159,19 +161,46 @@ async fn cmd_doctor(state: State<'_, AppState>) -> Result<DoctorReport, String> 
 #[tauri::command]
 async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let config = state.manager.load_config().map_err(err_str)?;
-    let paths = state.manager.effective_paths().map_err(err_str)?;
-    let install_drive = Some(inspect_install_drive(&paths));
-    let runtime = state.manager.status().await.map_err(err_str)?;
-    let health = if runtime.state == VmState::Running {
-        state.manager.guest_health().await.ok()
-    } else {
-        None
+    let paths = state.manager.effective_paths_for(&config);
+    let storage_root = paths.storage_root().to_path_buf();
+
+    let install_drive = {
+        let mut cache = state
+            .install_drive_cache
+            .lock()
+            .map_err(|_| "install_drive_cache lock poisoned".to_string())?;
+        if let Some((ref cached_root, ref info)) = *cache
+            && *cached_root == storage_root
+        {
+            Some(info.clone())
+        } else {
+            let info = inspect_install_drive(&paths);
+            *cache = Some((storage_root, info.clone()));
+            Some(info)
+        }
     };
-    let host = state
-        .host_sampler
-        .lock()
-        .ok()
-        .map(|mut sampler| sampler.sample(runtime.qemu_pid));
+
+    let runtime = state
+        .manager
+        .status_with(&config, &paths)
+        .await
+        .map_err(err_str)?;
+
+    let qemu_pid = runtime.qemu_pid;
+    let sampler = Arc::clone(&state.host_sampler);
+    let host_fut = tokio::task::spawn_blocking(move || {
+        sampler.lock().ok().map(|mut guard| guard.sample(qemu_pid))
+    });
+
+    let (health, host_res) = if runtime.state == VmState::Running {
+        let (h_res, host_join) =
+            tokio::join!(state.manager.guest_health_for_runtime(&runtime), host_fut);
+        (h_res.ok(), host_join)
+    } else {
+        (None, host_fut.await)
+    };
+    let host = host_res.ok().flatten();
+
     Ok(AppSnapshot {
         config,
         runtime,
@@ -1059,7 +1088,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(AppState {
             manager,
-            host_sampler: Mutex::new(HostMetricsSampler::new()),
+            host_sampler: Arc::new(Mutex::new(HostMetricsSampler::new())),
+            install_drive_cache: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             cmd_doctor,

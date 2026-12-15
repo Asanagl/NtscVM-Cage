@@ -3,7 +3,7 @@ import type { TranslationSchema } from './zh-CN';
 export const enUS: TranslationSchema = {
   app: {
     name: 'NtscVM Cage',
-    version: 'v0.1.2',
+    version: 'v0.1.3',
   },
   sidebar: {
     expand: 'Expand sidebar',

@@ -18,7 +18,7 @@ interface TermTab {
   label: string;
 }
 
-export const TerminalPage: React.FC<TerminalPageProps> = ({
+export const TerminalPage: React.FC<TerminalPageProps> = React.memo(({
   snapshot,
   visible = true,
   onNavigate,
@@ -244,4 +244,6 @@ export const TerminalPage: React.FC<TerminalPageProps> = ({
       </section>
     </div>
   );
-};
+});
+
+TerminalPage.displayName = 'TerminalPage';

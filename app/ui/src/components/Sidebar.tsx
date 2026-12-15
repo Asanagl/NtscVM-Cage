@@ -17,7 +17,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { AppSnapshot, ThemeMode, VmState } from '../lib/types';
+import type { AccelMode, ThemeMode, VmInstance, VmState } from '../lib/types';
 import { BrandLogo } from './BrandLogo';
 
 export type PageId =
@@ -59,7 +59,9 @@ interface SidebarProps {
   page: PageId;
   onSelect: (p: PageId) => void;
   vmState: VmState;
-  snapshot: AppSnapshot | null;
+  instances: VmInstance[];
+  activeInstanceId: string;
+  accel?: AccelMode;
   onSwitchInstance: (id: string) => void;
   onNewInstance: () => void;
   collapsed: boolean;
@@ -77,7 +79,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
     page,
     onSelect,
     vmState,
-    snapshot,
+    instances,
+    activeInstanceId,
+    accel,
     onSwitchInstance,
     onNewInstance,
     collapsed,
@@ -91,8 +95,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
   }) => {
     const { t } = useTranslation();
     const dotCls = STATUS_DOT[vmState] ?? '';
-    const instances = snapshot?.config.instances ?? [];
-    const activeId = snapshot?.config.active_instance_id ?? instances[0]?.id ?? 'default';
+    const activeId = activeInstanceId || instances[0]?.id || 'default';
     const busyVm =
       vmState === 'Running' ||
       vmState === 'Starting' ||
@@ -252,9 +255,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                 <span className={`status-dot${dotCls ? ` ${dotCls}` : ''}`} />
                 <span className="status-text-wrap">{t(`status.${vmState}`)}</span>
               </div>
-              {snapshot?.runtime.accel && (
+              {accel && (
                 <span className="status-accel-wrap mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {snapshot.runtime.accel.toUpperCase()}
+                  {accel.toUpperCase()}
                 </span>
               )}
             </div>

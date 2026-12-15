@@ -15,14 +15,15 @@ import {
 } from '../lib/ipc';
 import { reconcileSnapshot } from '../lib/snapshot';
 import { applyTheme, THEME_STORAGE_KEY } from '../lib/theme';
-import App from '../App';
+import App, { computePollIntervalMs } from '../App';
+import { Sidebar } from '../components/Sidebar';
 
 const tsxSources = import.meta.glob<string>(
   ['../App.tsx', '../components/*.tsx', '../pages/*.tsx'],
   { query: '?raw', import: 'default', eager: true }
 );
 
-describe('NtscVM-Cage v0.1.2 UI, Hooks & IPC Suite', () => {
+describe('NtscVM-Cage v0.1.3 UI, Hooks & IPC Suite', () => {
   beforeEach(() => {
     window.localStorage.clear();
     applyTheme('light');
@@ -315,12 +316,12 @@ describe('NtscVM-Cage v0.1.2 UI, Hooks & IPC Suite', () => {
     });
   });
 
-  it('renders SettingsPage with v0.1.2 version, SSH host key import toggle, and Factory Reset dialog', async () => {
+  it('renders SettingsPage with v0.1.3 version, SSH host key import toggle, and Factory Reset dialog', async () => {
     const sshSpy = vi.spyOn(ipc, 'updateSshSettings');
     render(<App initialPage="settings" />);
 
     await waitFor(() => {
-      expect(screen.getByText(/v0\.1\.2/)).toBeInTheDocument();
+      expect(screen.getByText(/v0\.1\.3/)).toBeInTheDocument();
     });
 
     await waitFor(() => {
@@ -526,5 +527,86 @@ describe('NtscVM-Cage v0.1.2 UI, Hooks & IPC Suite', () => {
     resetMockState();
     const cleanList = await ipc.listFiles('/home/ntsc');
     expect(cleanList.some((e) => e.name === 'exploit.py')).toBe(false);
+  });
+
+  it('isolates Sidebar from telemetry-only snapshot updates while Overview updates live metrics', async () => {
+    const base = await ipc.getSnapshot();
+    let current = base;
+
+    for (let i = 1; i <= 5; i++) {
+      const next = JSON.parse(JSON.stringify(current)) as typeof base;
+      if (next.health) {
+        next.health.cpu_percent = 10 + i * 7;
+        next.health.rx_bps = i * 2048;
+      }
+      if (next.host) {
+        next.host.cpu_total_percent = 20 + i;
+      }
+      const reconciled = reconcileSnapshot(current, next);
+      expect(reconciled).not.toBe(current);
+      expect(reconciled.config).toBe(current.config);
+      expect(reconciled.config.instances).toBe(current.config.instances);
+      expect(reconciled.runtime).toBe(current.runtime);
+      current = reconciled;
+    }
+
+    // End-to-end check inside <App>: real polling tick updates Overview RAM metric without mutating Sidebar DOM
+    expect((Sidebar as unknown as { $$typeof?: symbol }).$$typeof).toBe(Symbol.for('react.memo'));
+    vi.useFakeTimers();
+    resetMockState({ runtime: { state: 'Running' }, health: { ram_used_mb: 777 } });
+    render(<App initialPage="overview" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(screen.getByText(/777 \/ 1536 MB/)).toBeInTheDocument();
+
+    const sidebar = screen.getByRole('complementary', { name: 'NtscVM Cage' });
+    let sidebarMutations = 0;
+    const observer = new MutationObserver((records) => {
+      sidebarMutations += records.length;
+    });
+    observer.observe(sidebar, { childList: true, subtree: true, attributes: true, characterData: true });
+
+    resetMockState({ runtime: { state: 'Running' }, health: { ram_used_mb: 888 } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    expect(screen.getByText(/888 \/ 1536 MB/)).toBeInTheDocument();
+    await Promise.resolve();
+    observer.disconnect();
+    expect(sidebarMutations).toBe(0);
+  });
+
+  it('uses adaptive polling intervals and defers lazy Terminal/Desktop mounting until visited', async () => {
+    expect(computePollIntervalMs('Starting', 'overview')).toBe(1500);
+    expect(computePollIntervalMs('Running', 'overview')).toBe(2000);
+    expect(computePollIntervalMs('Running', 'ports')).toBe(2000);
+    expect(computePollIntervalMs('Running', 'settings')).toBe(5000);
+    expect(computePollIntervalMs('Stopped', 'overview')).toBe(8000);
+
+    const resolver = vi.fn((snap: Awaited<ReturnType<typeof ipc.getSnapshot>> | null) =>
+      computePollIntervalMs(snap?.runtime.state, 'overview')
+    );
+    const snapSpy = vi.spyOn(ipc, 'getSnapshot');
+    const { unmount } = renderHook(() => useVmSnapshot(resolver));
+    await waitFor(() => {
+      expect(snapSpy).toHaveBeenCalledTimes(1);
+      expect(resolver).toHaveBeenCalled();
+    });
+    unmount();
+
+    resetMockState({ runtime: { state: 'Running' } });
+    render(<App initialPage="overview" />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Overview' })).toBeInTheDocument();
+    });
+    expect(document.querySelector('.xterm-host')).toBeNull();
+    expect(document.querySelector('.novnc-stage')).toBeNull();
+
+    const sidebar = screen.getByRole('complementary', { name: 'NtscVM Cage' });
+    fireEvent.click(within(sidebar).getByRole('button', { name: 'Terminal' }));
+    await waitFor(() => {
+      expect(document.querySelector('.xterm-host')).not.toBeNull();
+    });
   });
 });

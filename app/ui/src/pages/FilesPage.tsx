@@ -19,7 +19,7 @@ interface FilesPageProps {
 
 const ROOT_DIR = '/home/ntsc';
 
-export const FilesPage: React.FC<FilesPageProps> = ({ snapshot }) => {
+export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => {
   const { t } = useTranslation();
   const running = snapshot.runtime.state === 'Running';
   const activeInstanceId =
@@ -279,4 +279,6 @@ export const FilesPage: React.FC<FilesPageProps> = ({ snapshot }) => {
       )}
     </div>
   );
-};
+});
+
+FilesPage.displayName = 'FilesPage';

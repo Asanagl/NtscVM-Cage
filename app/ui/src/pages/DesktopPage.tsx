@@ -29,7 +29,7 @@ interface DesktopPageProps {
   onNavigate: (page: PageId) => void;
 }
 
-export const DesktopPage: React.FC<DesktopPageProps> = ({
+export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
   snapshot,
   onRefresh,
   onNavigate,
@@ -428,4 +428,6 @@ export const DesktopPage: React.FC<DesktopPageProps> = ({
       </div>
     </div>
   );
-};
+});
+
+DesktopPage.displayName = 'DesktopPage';

@@ -25,7 +25,7 @@ interface SettingsPageProps {
   onNavigate?: (page: PageId) => void;
 }
 
-export const SettingsPage: React.FC<SettingsPageProps> = ({ snapshot, onRefresh }) => {
+export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot, onRefresh }) => {
   const { t } = useTranslation();
   const { config, runtime, install_drive } = snapshot;
   const activeInstanceId = config.active_instance_id ?? runtime.instance_id ?? 'default';
@@ -610,4 +610,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ snapshot, onRefresh 
       />
     </div>
   );
-};
+});
+
+SettingsPage.displayName = 'SettingsPage';

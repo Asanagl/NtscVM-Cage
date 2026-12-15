@@ -43,6 +43,9 @@
     --radius-sm: 6px;
     --radius-md: 10px;
     --radius-lg: 12px;
+    --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --dur-fast: 120ms;
+    --dur-base: 160ms;
     color-scheme: light;
   }
 
@@ -196,7 +199,8 @@
     display: flex;
     flex-direction: column;
     z-index: 35;
-    transition: transform 0.16s ease;
+    contain: layout style;
+    transition: transform var(--dur-base) var(--ease-standard);
   }
   .sidebar.collapsed {
     width: 68px;
@@ -562,6 +566,7 @@
     border-radius: var(--radius-md);
     padding: 18px 20px;
     min-width: 0;
+    contain: layout style;
   }
   .card-compact {
     padding: 14px 18px;
@@ -610,12 +615,15 @@
     border: 1px solid var(--border);
     background: var(--bg-surface);
     color: var(--text-primary);
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+    transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard), transform 100ms var(--ease-standard);
     white-space: nowrap;
   }
   .btn:hover:not(:disabled) {
     background: var(--bg-subtle);
     border-color: var(--border-strong);
+  }
+  .btn:active:not(:disabled) {
+    transform: scale(0.985);
   }
   .btn:disabled {
     opacity: 0.42;
@@ -732,6 +740,7 @@
     justify-content: space-between;
     gap: 10px;
     padding: 16px;
+    contain: layout style;
   }
   .metric-top {
     display: flex;
@@ -772,9 +781,21 @@
   .hairline-track.thick {
     height: 6px;
   }
+  .hairline-track.stacked {
+    position: relative;
+    display: block;
+  }
+  .hairline-layer {
+    position: absolute;
+    inset: 0;
+    transform-origin: left center;
+    transition: transform 180ms var(--ease-standard);
+    will-change: transform;
+  }
   .hairline-fill {
     height: 100%;
-    transition: width 0.18s ease;
+    transform-origin: left center;
+    transition: transform 180ms var(--ease-standard);
   }
   .sparkline-wrap {
     width: 100%;
@@ -814,10 +835,12 @@
     font-size: 20px;
     font-weight: 600;
     letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
   }
   .host-legend {
     display: flex;
     flex-wrap: wrap;
+    font-variant-numeric: tabular-nums;
     align-items: center;
     gap: 6px 14px;
     font-size: 12px;
@@ -847,6 +870,7 @@
     border-radius: var(--radius-md);
     padding: 16px;
     min-width: 0;
+    font-variant-numeric: tabular-nums;
   }
   .topo-node-title {
     font-size: 13px;
@@ -1107,6 +1131,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    animation: drawerEnter var(--dur-base) var(--ease-standard) both;
   }
   .cheatsheet-head {
     padding: 13px 16px;
@@ -1307,7 +1332,65 @@
     color: var(--accent-blue);
   }
 
-  /* ---------------- Modals ---------------- */
+  /* ---------------- Modals & Motion Keyframes ---------------- */
+  @keyframes pageEnter {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes fadeIn {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes modalEnter {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+  @keyframes drawerEnter {
+    from {
+      opacity: 0;
+      transform: translateX(10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  .page-view {
+    animation: pageEnter var(--dur-base) var(--ease-standard) both;
+  }
+  .tab-panel-visible {
+    display: block;
+    animation: pageEnter var(--dur-base) var(--ease-standard) both;
+  }
+  .tab-panel-hidden {
+    display: none;
+  }
+  .page-fallback {
+    padding: 24px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+
   .modal-backdrop {
     position: fixed;
     inset: 0;
@@ -1317,6 +1400,7 @@
     align-items: center;
     justify-content: center;
     padding: 20px;
+    animation: fadeIn var(--dur-fast) var(--ease-standard) both;
   }
   .modal-panel {
     width: 100%;
@@ -1328,6 +1412,7 @@
     border-radius: var(--radius-lg);
     padding: 24px;
     box-shadow: var(--shadow-md);
+    animation: modalEnter var(--dur-base) var(--ease-standard) both;
   }
   .modal-title {
     margin: 0 0 8px;
@@ -1593,6 +1678,17 @@
   }
   .page-title {
     font-size: 21px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 }

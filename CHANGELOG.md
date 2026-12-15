@@ -5,6 +5,15 @@ All notable changes to **NtscVM-Cage** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-15
+
+### Performance & Motion
+- **Frontend Bundle Splitting & Lazy Keep-Alive (`app/ui`)**: Converted `Terminal`, `Desktop`, `Wizard`, `Toolkits`, `Ports`, `Files`, and `Settings` views to `React.lazy` routes with `novnc` isolated into a dedicated lazy chunk, and deferred mounting `TerminalPage`/`DesktopPage` until first visit while preserving active PTY/noVNC sessions across tab switches.
+- **Adaptive Polling & Zero Telemetry Re-Render Sidebar (`useVmSnapshot`, `App`, `Sidebar`)**: Added state/route-aware polling intervals (`1500ms` transitions, `2000ms` active Overview/Ports telemetry, `5000ms` Running secondary views, `8000ms` idle/stopped), memoized all page components, and decoupled `Sidebar` from `health`/`host` telemetry updates.
+- **GPU-Composited Micro-Motion & Reduced-Motion Support (`index.css`, `HostFootprintCard`, `WizardPage`)**: Replaced layout-reflowing `transition: width` bars with GPU-composited `transform: scaleX(...)` `.hairline-layer` indicators, added crisp 120–160ms compositor `cubic-bezier(0.2, 0, 0, 1)` transitions for page switches, modals, drawers, and tactile button presses, applied `tabular-nums` & CSS `contain: layout style`, and honored `@media (prefers-reduced-motion: reduce)`.
+- **Rust Host Snapshot Caching & Parallelism (`ntscvm-core`, `app/src-tauri`)**: Added mtime/size-validated `VmManager` config caching, persistent `AgentClient` connection-pool reuse, cached `InstallDriveInfo`, and concurrent `tokio::join!` execution of guest health polling and blocking Win32 host metric sampling.
+- **Guest Agent `/proc` Incremental Caching (`ntscvm_agent/metrics.py`)**: Parsed `/proc/net/{tcp,tcp6,udp,udp6}` listening inodes before scanning `/proc/<pid>/fd`, cached unchanged PID/inode mappings (`15s` TTL) with deferred `comm` reads and sorted-PID early-exit, and added short-TTL caching for `read_disk()` (`10s`) and primary NIC detection (`30s`).
+
 ## [0.1.2] - 2026-12-15
 
 ### Added

@@ -1,30 +1,79 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { setAppLanguage } from './i18n';
 import { useTheme } from './hooks/useTheme';
 import { useTelemetryHistory } from './hooks/useTelemetryHistory';
 import { useVmSnapshot } from './hooks/useVmSnapshot';
 import { ipc } from './lib/ipc';
+import type { AppSnapshot, VmInstance, VmState } from './lib/types';
 import type { PageId } from './components/Sidebar';
 import { MobileBottomNav, MobileTopbar, Sidebar } from './components/Sidebar';
 import { OverviewPage } from './pages/OverviewPage';
-import { WizardPage } from './pages/WizardPage';
-import { TerminalPage } from './pages/TerminalPage';
-import { DesktopPage } from './pages/DesktopPage';
-import { ToolsPage } from './pages/ToolsPage';
-import { PortsPage } from './pages/PortsPage';
-import { FilesPage } from './pages/FilesPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+const TerminalPage = React.lazy(() =>
+  import('./pages/TerminalPage').then((m) => ({ default: m.TerminalPage }))
+);
+const DesktopPage = React.lazy(() =>
+  import('./pages/DesktopPage').then((m) => ({ default: m.DesktopPage }))
+);
+const WizardPage = React.lazy(() =>
+  import('./pages/WizardPage').then((m) => ({ default: m.WizardPage }))
+);
+const ToolsPage = React.lazy(() =>
+  import('./pages/ToolsPage').then((m) => ({ default: m.ToolsPage }))
+);
+const PortsPage = React.lazy(() =>
+  import('./pages/PortsPage').then((m) => ({ default: m.PortsPage }))
+);
+const FilesPage = React.lazy(() =>
+  import('./pages/FilesPage').then((m) => ({ default: m.FilesPage }))
+);
+const SettingsPage = React.lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+
+const EMPTY_INSTANCES: VmInstance[] = [];
+
+export function computePollIntervalMs(state: VmState | undefined, page: PageId): number {
+  if (
+    state === 'Starting' ||
+    state === 'Stopping' ||
+    state === 'Downloading' ||
+    state === 'Resetting'
+  ) {
+    return 1500;
+  }
+  if (state === 'Running') {
+    return page === 'overview' || page === 'ports' ? 2000 : 5000;
+  }
+  return 8000;
+}
 
 export function App({ initialPage }: { initialPage?: PageId } = {}) {
   const { t, i18n } = useTranslation();
   const { theme, toggleTheme } = useTheme();
-  const { snapshot, error, refresh } = useVmSnapshot(2000);
   const [page, setPage] = useState<PageId>(initialPage ?? 'overview');
+  const pageRef = useRef<PageId>(page);
+  pageRef.current = page;
+
+  const pollIntervalResolver = useCallback(
+    (snap: AppSnapshot | null) => computePollIntervalMs(snap?.runtime.state, pageRef.current),
+    []
+  );
+  const { snapshot, error, refresh } = useVmSnapshot(pollIntervalResolver);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
+  const [visitedTerminal, setVisitedTerminal] = useState(() => initialPage === 'terminal');
+  const [visitedDesktop, setVisitedDesktop] = useState(() => initialPage === 'desktop');
   const didAutoRouteRef = useRef(Boolean(initialPage));
+  const prevPageRef = useRef<PageId>(page);
+
+  useEffect(() => {
+    if (page === 'terminal') setVisitedTerminal(true);
+    if (page === 'desktop') setVisitedDesktop(true);
+  }, [page]);
 
   useEffect(() => {
     if (!didAutoRouteRef.current && snapshot) {
@@ -39,7 +88,12 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
     if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
       window.scrollTo({ top: 0 });
     }
-  }, [page]);
+    const prevPage = prevPageRef.current;
+    prevPageRef.current = page;
+    if (prevPage !== page && (page === 'overview' || page === 'ports')) {
+      void refresh();
+    }
+  }, [page, refresh]);
 
   const running = snapshot?.runtime.state === 'Running';
   const telemetrySamples = useTelemetryHistory(snapshot?.health ?? null, Boolean(running));
@@ -49,6 +103,26 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
   const handleToggleLang = useCallback(() => {
     setAppLanguage(lang === 'zh-CN' ? 'en-US' : 'zh-CN');
   }, [lang]);
+
+  const handleNewInstance = useCallback(() => {
+    setPage('wizard');
+  }, []);
+
+  const handleToggleCollapse = useCallback(() => {
+    setSidebarCollapsed((c) => !c);
+  }, []);
+
+  const handleOpenMenu = useCallback(() => {
+    setMobileOpen(true);
+  }, []);
+
+  const handleCloseMobile = useCallback(() => {
+    setMobileOpen(false);
+  }, []);
+
+  const handleWizardComplete = useCallback(() => {
+    setPage('overview');
+  }, []);
 
   const handleSwitchInstance = useCallback(
     async (id: string) => {
@@ -65,8 +139,16 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
   );
 
   const vmState = snapshot?.runtime.state ?? 'Uninitialized';
+  const instances = snapshot?.config.instances ?? EMPTY_INSTANCES;
+  const activeInstanceId = snapshot?.config.active_instance_id ?? instances[0]?.id ?? 'default';
+  const accel = snapshot?.runtime.accel;
   const widePage = page === 'terminal' || page === 'desktop';
   const activeBannerError = switchError || error;
+  const suspenseFallback = (
+    <div className="page-fallback" aria-busy="true">
+      {t('wizard.phaseInitializing')}
+    </div>
+  );
 
   return (
     <div className="app-shell">
@@ -74,13 +156,15 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
         page={page}
         onSelect={setPage}
         vmState={vmState}
-        snapshot={snapshot}
+        instances={instances}
+        activeInstanceId={activeInstanceId}
+        accel={accel}
         onSwitchInstance={handleSwitchInstance}
-        onNewInstance={() => setPage('wizard')}
+        onNewInstance={handleNewInstance}
         collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onToggleCollapse={handleToggleCollapse}
         mobileOpen={mobileOpen}
-        onCloseMobile={() => setMobileOpen(false)}
+        onCloseMobile={handleCloseMobile}
         theme={theme}
         onToggleTheme={toggleTheme}
         lang={lang}
@@ -91,7 +175,7 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
         <MobileTopbar
           page={page}
           vmState={vmState}
-          onOpenMenu={() => setMobileOpen(true)}
+          onOpenMenu={handleOpenMenu}
           onSelect={setPage}
         />
 
@@ -109,27 +193,31 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
               </div>
             </div>
           ) : (
-            <>
-              {page === 'overview' && snapshot && (
-                <OverviewPage
-                  snapshot={snapshot}
-                  telemetrySamples={telemetrySamples}
-                  onRefresh={refresh}
-                  onNavigate={setPage}
-                />
+            <Suspense fallback={suspenseFallback}>
+              {page === 'overview' && (
+                <div key="overview" className="page-view">
+                  <OverviewPage
+                    snapshot={snapshot}
+                    telemetrySamples={telemetrySamples}
+                    onRefresh={refresh}
+                    onNavigate={setPage}
+                  />
+                </div>
               )}
 
               {page === 'wizard' && (
-                <WizardPage
-                  snapshot={snapshot}
-                  onRefresh={refresh}
-                  onComplete={() => setPage('overview')}
-                />
+                <div key="wizard" className="page-view">
+                  <WizardPage
+                    snapshot={snapshot}
+                    onRefresh={refresh}
+                    onComplete={handleWizardComplete}
+                  />
+                </div>
               )}
 
-              {/* Persistent Terminal & Desktop keep WebSocket/noVNC sessions alive across tabs */}
-              {snapshot && (
-                <div style={{ display: page === 'terminal' ? 'block' : 'none' }}>
+              {/* Persistent Terminal & Desktop lazy-load on first visit, then stay mounted across tabs */}
+              {(visitedTerminal || page === 'terminal') && (
+                <div className={page === 'terminal' ? 'tab-panel-visible' : 'tab-panel-hidden'}>
                   <TerminalPage
                     snapshot={snapshot}
                     visible={page === 'terminal'}
@@ -138,8 +226,8 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
                 </div>
               )}
 
-              {snapshot && (
-                <div style={{ display: page === 'desktop' ? 'block' : 'none' }}>
+              {(visitedDesktop || page === 'desktop') && (
+                <div className={page === 'desktop' ? 'tab-panel-visible' : 'tab-panel-hidden'}>
                   <DesktopPage
                     snapshot={snapshot}
                     onRefresh={refresh}
@@ -148,33 +236,41 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
                 </div>
               )}
 
-              {page === 'tools' && snapshot && (
-                <ToolsPage
-                  snapshot={snapshot}
-                  onRefresh={refresh}
-                  onNavigate={setPage}
-                />
+              {page === 'tools' && (
+                <div key="tools" className="page-view">
+                  <ToolsPage
+                    snapshot={snapshot}
+                    onRefresh={refresh}
+                    onNavigate={setPage}
+                  />
+                </div>
               )}
 
-              {page === 'ports' && snapshot && (
-                <PortsPage
-                  snapshot={snapshot}
-                  onRefresh={refresh}
-                />
+              {page === 'ports' && (
+                <div key="ports" className="page-view">
+                  <PortsPage
+                    snapshot={snapshot}
+                    onRefresh={refresh}
+                  />
+                </div>
               )}
 
-              {page === 'files' && snapshot && (
-                <FilesPage snapshot={snapshot} />
+              {page === 'files' && (
+                <div key="files" className="page-view">
+                  <FilesPage snapshot={snapshot} />
+                </div>
               )}
 
-              {page === 'settings' && snapshot && (
-                <SettingsPage
-                  snapshot={snapshot}
-                  onRefresh={refresh}
-                  onNavigate={setPage}
-                />
+              {page === 'settings' && (
+                <div key="settings" className="page-view">
+                  <SettingsPage
+                    snapshot={snapshot}
+                    onRefresh={refresh}
+                    onNavigate={setPage}
+                  />
+                </div>
               )}
-            </>
+            </Suspense>
           )}
         </main>
 

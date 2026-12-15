@@ -11,7 +11,7 @@ interface ToolsPageProps {
   onNavigate: (page: PageId) => void;
 }
 
-export const ToolsPage: React.FC<ToolsPageProps> = ({ snapshot, onRefresh, onNavigate }) => {
+export const ToolsPage: React.FC<ToolsPageProps> = React.memo(({ snapshot, onRefresh, onNavigate }) => {
   const { t } = useTranslation();
   const running = snapshot.runtime.state === 'Running';
   const activeInstanceId =
@@ -245,4 +245,6 @@ export const ToolsPage: React.FC<ToolsPageProps> = ({ snapshot, onRefresh, onNav
       )}
     </div>
   );
-};
+});
+
+ToolsPage.displayName = 'ToolsPage';

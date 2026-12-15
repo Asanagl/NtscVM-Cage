@@ -70,7 +70,7 @@ function formatPhaseLabel(p: DownloadProgress, t: (key: string) => string): stri
   }
 }
 
-export const WizardPage: React.FC<WizardPageProps> = ({
+export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   snapshot,
   onRefresh,
   onComplete,
@@ -537,10 +537,13 @@ export const WizardPage: React.FC<WizardPageProps> = ({
                   : `${progressPct}%`}
               </span>
             </div>
-            <div className="hairline-track thick">
+            <div className="hairline-track thick stacked">
               <div
-                className="hairline-fill"
-                style={{ width: `${progressPct}%`, background: 'var(--accent-primary)' }}
+                className="hairline-layer"
+                style={{
+                  transform: `scaleX(${(progressPct / 100).toFixed(4)})`,
+                  background: 'var(--accent-primary)',
+                }}
               />
             </div>
           </div>
@@ -575,4 +578,6 @@ export const WizardPage: React.FC<WizardPageProps> = ({
       </section>
     </div>
   );
-};
+});
+
+WizardPage.displayName = 'WizardPage';

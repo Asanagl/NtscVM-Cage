@@ -14,8 +14,9 @@
 
 ---
 
-## 核心特性（v0.1.2）
+## 核心特性（v0.1.3）
 
+- **全栈性能优化与 GPU 合成微动效（v0.1.3）**：前端采用 `React.lazy` 按需拆分 `xterm.js`、`noVNC` 与 7 个子页（首屏 JS 体积从 `717,406 B` 降至 `366,894 B`，降幅 **48.86%**）并保留已访问面板实例状态；引入页面可见性与操作态自适应轮询（`1500/2000/5000/8000 ms`）及侧栏遥测零重绘隔离；全界面改用 GPU `scaleX` 进度条与 120–160ms 合成动效并完整支持 `prefers-reduced-motion`；Rust/Tauri 层引入配置指纹缓存、HTTP 连接池复用与并行健康采样，Guest Agent `/proc` 扫描启用 inode 集合缓存，降低后台轮询延迟与 CPU 占用。
 - **五大发行版自动装机与多实例管理**：支持 `Debian 13`、`Ubuntu 24.04 LTS`、`CentOS Stream 9`、`Fedora Cloud 42` 与 `Kali Linux`，基于官方校验文件（SHA-256 / SHA-512）校验拉取或离线导入 `.qcow2` / `.tar.xz`，通过本地 NoCloud HTTP 种子服务自动注入 Guest Agent 与工具包；每实例独立 `vm/<id>/system.qcow2` 与 `home.qcow2` 磁盘，支持侧栏下拉一键切换与删除，同时向下兼容 `v0.1.0`/`v0.1.1` 旧版单实例目录布局。
 - **跨发行版模块化工具包与国内镜像测速**：内置 `net_core`、`packet_sec`、`web_lab`、`dev_build`、`desktop` 五组跨 `apt`/`dnf` 工具包，既可在向导装机时勾选，也可在运行中通过「工具包」页或 `ntscvm pkg install` 按需补充；支持 **USTC / TUNA / Aliyun** 国内软件源测速切换与宿主机代理同步（`http://10.0.2.2:<port>`）。
 - **QEMU 原生 QMP 动态端口转发与自动发现**：免重启通过 QMP `hostfwd_add` / `hostfwd_remove` 热增删与启停 TCP/UDP 转发规则；自动扫描虚拟机 `/proc/net` 新监听端口并提示一键映射；绑定 `0.0.0.0` 对局域网暴露时强制二次确认。
@@ -44,7 +45,7 @@
 
 ---
 
-## 安装方式（v0.1.2）
+## 安装方式（v0.1.3）
 
 > **安装位置建议（推荐 C 盘）**
 > 建议将程序本体安装在 **C 盘（系统盘）默认用户目录**，以保证 Windows 用户配置 NTFS ACL 权限边界清晰、避免外接或非固定盘符断开导致路径失效，同时降低 WHPX/Hyper-V 路径解析与安全策略冲突。若系统盘空间紧张，可在程序安装于 C 盘后，于「设置 → 存储位置与盘符」中仅将大体积 `.qcow2` 磁盘迁移至 D/E 盘。
@@ -53,9 +54,9 @@
 
 | 分发形态 | 文件名 | 适用场景与数据目录 |
 | :--- | :--- | :--- |
-| **NSIS 安装包（推荐）** | `NtscVM-Cage_0.1.2_x64-setup.exe` | 按当前用户安装，无需管理员权限；数据存储于 `%USERPROFILE%\.ntscvm-cage\` |
-| **Portable 便携版** | `NtscVM-Cage_v0.1.2_x64-portable.zip` | 解压即用；默认使用 `%USERPROFILE%\.ntscvm-cage\`，运行 `Launch-Portable-LocalData.cmd` 可隔离至同目录 `data\` |
-| **MSIX 应用包** | `NtscVM-Cage_0.1.2_x64.msix` | Windows 10/11 包分发测试（附带应用执行别名 `ntscvm.exe`；自签名安装说明见 [packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)） |
+| **NSIS 安装包（推荐）** | `NtscVM-Cage_0.1.3_x64-setup.exe` | 按当前用户安装，无需管理员权限；数据存储于 `%USERPROFILE%\.ntscvm-cage\` |
+| **Portable 便携版** | `NtscVM-Cage_v0.1.3_x64-portable.zip` | 解压即用；默认使用 `%USERPROFILE%\.ntscvm-cage\`，运行 `Launch-Portable-LocalData.cmd` 可隔离至同目录 `data\` |
+| **MSIX 应用包** | `NtscVM-Cage_0.1.3_x64.msix` | Windows 10/11 包分发测试（附带应用执行别名 `ntscvm.exe`；自签名安装说明见 [packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)） |
 
 ---
 
@@ -116,8 +117,8 @@ pnpm --dir app/ui build
 # 5. 构建 Release CLI + Tauri NSIS 安装包 + Portable / MSIX 产物
 cargo build --release -p ntscvm-cli
 node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis
-cargo xtask package-portable --version 0.1.2
-cargo xtask package-msix --version 0.1.2.0 --self-sign-dev
+cargo xtask package-portable --version 0.1.3
+cargo xtask package-msix --version 0.1.3.0 --self-sign-dev
 cargo xtask package-qemu-runtime
 ```
 

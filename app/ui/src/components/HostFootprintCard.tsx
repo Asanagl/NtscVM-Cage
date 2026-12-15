@@ -19,6 +19,9 @@ export const HostFootprintCard: React.FC<HostFootprintCardProps> = React.memo(({
   const qemuCpu = Math.min(totalCpu, Math.max(0, host.qemu_cpu_percent));
   const otherCpu = Math.max(0, totalCpu - qemuCpu);
 
+  const totalCpuRatio = Math.max(0, Math.min(1, totalCpu / 100));
+  const qemuCpuRatio = Math.max(0, Math.min(totalCpuRatio, qemuCpu / 100));
+
   const ramTotalMb = Math.max(1, host.ram_total_mb);
   const ramUsedMb = Math.min(ramTotalMb, Math.max(0, host.ram_used_mb));
   const qemuRamMb = Math.min(ramUsedMb, Math.max(0, host.qemu_ram_mb));
@@ -30,8 +33,8 @@ export const HostFootprintCard: React.FC<HostFootprintCardProps> = React.memo(({
   const otherRamGb = otherRamMb / 1024;
 
   const hostRamPct = Math.round((ramUsedMb / ramTotalMb) * 100);
-  const qemuRamPct = (qemuRamMb / ramTotalMb) * 100;
-  const otherRamPct = Math.min(100 - qemuRamPct, (otherRamMb / ramTotalMb) * 100);
+  const totalRamRatio = Math.max(0, Math.min(1, ramUsedMb / ramTotalMb));
+  const qemuRamRatio = Math.max(0, Math.min(totalRamRatio, qemuRamMb / ramTotalMb));
 
   const loadBadge =
     totalCpu > 75 || hostRamPct > 80
@@ -58,14 +61,20 @@ export const HostFootprintCard: React.FC<HostFootprintCardProps> = React.memo(({
             </span>
             <span className="host-val mono">{totalCpu.toFixed(1)}%</span>
           </div>
-          <div className="hairline-track thick" role="presentation">
+          <div className="hairline-track thick stacked" role="presentation">
             <div
-              className="hairline-fill"
-              style={{ width: `${qemuCpu.toFixed(1)}%`, background: 'var(--accent-blue)' }}
+              className="hairline-layer"
+              style={{
+                transform: `scaleX(${totalCpuRatio.toFixed(4)})`,
+                background: 'var(--track-host-other)',
+              }}
             />
             <div
-              className="hairline-fill"
-              style={{ width: `${otherCpu.toFixed(1)}%`, background: 'var(--track-host-other)' }}
+              className="hairline-layer"
+              style={{
+                transform: `scaleX(${qemuCpuRatio.toFixed(4)})`,
+                background: 'var(--accent-blue)',
+              }}
             />
           </div>
           <div className="host-legend mono">
@@ -90,14 +99,20 @@ export const HostFootprintCard: React.FC<HostFootprintCardProps> = React.memo(({
               {ramUsedGb.toFixed(1)} GB ({hostRamPct}%)
             </span>
           </div>
-          <div className="hairline-track thick" role="presentation">
+          <div className="hairline-track thick stacked" role="presentation">
             <div
-              className="hairline-fill"
-              style={{ width: `${qemuRamPct.toFixed(1)}%`, background: 'var(--status-ok)' }}
+              className="hairline-layer"
+              style={{
+                transform: `scaleX(${totalRamRatio.toFixed(4)})`,
+                background: 'var(--track-host-other)',
+              }}
             />
             <div
-              className="hairline-fill"
-              style={{ width: `${otherRamPct.toFixed(1)}%`, background: 'var(--track-host-other)' }}
+              className="hairline-layer"
+              style={{
+                transform: `scaleX(${qemuRamRatio.toFixed(4)})`,
+                background: 'var(--status-ok)',
+              }}
             />
           </div>
           <div className="host-legend mono">

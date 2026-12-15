@@ -12,7 +12,7 @@ interface PortsPageProps {
   onRefresh: () => Promise<void>;
 }
 
-export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => {
+export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRefresh }) => {
   const { t } = useTranslation();
   const { config, runtime, health } = snapshot;
   const running = runtime.state === 'Running';
@@ -385,4 +385,6 @@ export const PortsPage: React.FC<PortsPageProps> = ({ snapshot, onRefresh }) => 
       />
     </div>
   );
-};
+});
+
+PortsPage.displayName = 'PortsPage';

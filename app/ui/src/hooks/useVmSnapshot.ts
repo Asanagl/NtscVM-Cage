@@ -3,6 +3,8 @@ import { ipc } from '../lib/ipc';
 import { reconcileSnapshot } from '../lib/snapshot';
 import type { AppSnapshot } from '../lib/types';
 
+export type PollInterval = number | ((snapshot: AppSnapshot | null) => number);
+
 export interface VmSnapshotState {
   snapshot: AppSnapshot | null;
   error: string | null;
@@ -11,17 +13,21 @@ export interface VmSnapshotState {
 }
 
 /**
- * Sequential snapshot polling:
+ * Sequential adaptive snapshot polling:
  * - the next poll is scheduled only after the previous one settles (no overlapping requests);
+ * - polling interval adapts dynamically via a fixed ms or `(snapshot) => ms` resolver;
  * - polling pauses while `document.hidden` and refreshes immediately when the page is visible again;
  * - unchanged snapshots keep their identity (structural sharing) so the tree does not re-render.
  */
-export function useVmSnapshot(intervalMs = 3000): VmSnapshotState {
+export function useVmSnapshot(intervalMsOrFn: PollInterval = 3000): VmSnapshotState {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<void> | null>(null);
   const pendingRef = useRef(false);
+  const snapshotRef = useRef<AppSnapshot | null>(null);
+  const intervalRef = useRef<PollInterval>(intervalMsOrFn);
+  intervalRef.current = intervalMsOrFn;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -43,7 +49,11 @@ export function useVmSnapshot(intervalMs = 3000): VmSnapshotState {
         try {
           const next = await ipc.getSnapshot();
           if (!mountedRef.current) return;
-          setSnapshot((prev) => reconcileSnapshot(prev, next));
+          setSnapshot((prev) => {
+            const reconciled = reconcileSnapshot(prev, next);
+            snapshotRef.current = reconciled;
+            return reconciled;
+          });
           setError((prev) => (prev === null ? prev : null));
         } catch (err) {
           if (!mountedRef.current) return;
@@ -59,10 +69,20 @@ export function useVmSnapshot(intervalMs = 3000): VmSnapshotState {
     return promise;
   }, []);
 
+  const fixedInterval = typeof intervalMsOrFn === 'number' ? intervalMsOrFn : null;
+
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
     let looping = false;
+
+    const resolveDelay = () => {
+      const raw =
+        typeof intervalRef.current === 'function'
+          ? intervalRef.current(snapshotRef.current)
+          : intervalRef.current;
+      return Math.max(250, raw);
+    };
 
     const tick = async () => {
       timer = undefined;
@@ -76,7 +96,7 @@ export function useVmSnapshot(intervalMs = 3000): VmSnapshotState {
         looping = false;
         return;
       }
-      timer = window.setTimeout(tick, intervalMs);
+      timer = window.setTimeout(tick, resolveDelay());
     };
 
     const start = () => {
@@ -102,7 +122,7 @@ export function useVmSnapshot(intervalMs = 3000): VmSnapshotState {
       if (timer !== undefined) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [refresh, intervalMs]);
+  }, [refresh, fixedInterval]);
 
   return { snapshot, error, refresh };
 }

@@ -102,3 +102,63 @@ def test_detect_primary_interface_fallback(tmp_path: Path) -> None:
     (sys_net / "lo" / "statistics").mkdir(parents=True)
     (sys_net / "enp0s2" / "statistics").mkdir(parents=True)
     assert detect_primary_interface(sys_net) == "enp0s2"
+
+
+def test_discover_listening_ports_caches_unchanged_inodes_and_early_exits(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from ntscvm_agent.metrics import MetricsCollector
+
+    proc, sys_net = _setup_fake_proc_and_sys(tmp_path)
+    (proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1001 1 000\n",
+        encoding="utf-8",
+    )
+    (proc / "net" / "tcp6").write_text("  sl\n", encoding="utf-8")
+    (proc / "net" / "udp").write_text("  sl\n", encoding="utf-8")
+    (proc / "net" / "udp6").write_text("  sl\n", encoding="utf-8")
+
+    links: dict[Path, str] = {}
+    for pid, ino, comm in [(101, "1001", "python3"), (102, "2002", "nginx"), (999, "9999", "tail")]:
+        fd_dir = proc / str(pid) / "fd"
+        fd_dir.mkdir(parents=True)
+        (proc / str(pid) / "comm").write_text(comm + "\n", encoding="utf-8")
+        fd_file = fd_dir / "0"
+        fd_file.write_text("", encoding="utf-8")
+        links[fd_file] = f"socket:[{ino}]"
+
+    calls = 0
+
+    def fake_readlink(path: Path | str) -> str:
+        nonlocal calls
+        calls += 1
+        return links[Path(path)]
+
+    monkeypatch.setattr("ntscvm_agent.metrics.os.readlink", fake_readlink)
+    collector = MetricsCollector(proc_root=proc, sys_net_root=sys_net, home_root=tmp_path)
+
+    # First poll scans until inode 1001 is found and skips scanning later PIDs when early-exit hits
+    ports1 = collector.discover_listening_ports()
+    assert len(ports1) == 1
+    assert ports1[0]["process"] == "python3"
+    assert calls >= 1
+    assert calls < len(links)  # early-exited before scanning PID 999 (unless iterdir order puts 999 first; 101/102 < 999)
+
+    # Second poll with unchanged inode set performs ZERO readlink calls
+    prev_calls = calls
+    ports2 = collector.discover_listening_ports()
+    assert len(ports2) == 1
+    assert calls == prev_calls
+
+    # New listening port immediately invalidates cache and resolves the new process
+    (proc / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1001 1 000\n"
+        "   1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2002 1 000\n",
+        encoding="utf-8",
+    )
+    ports3 = collector.discover_listening_ports()
+    assert {(p["port"], p["process"]) for p in ports3} == {(80, "nginx"), (8000, "python3")}
+    assert calls > prev_calls
